@@ -11,8 +11,8 @@ use ytmapi_rs::{
     common::YoutubeID,
     parse::{
         BasicSearchResultCommunityPlaylist, SearchResultAlbum, SearchResultArtist,
-        SearchResultCommunityPlaylist, SearchResultFeaturedPlaylist, SearchResultSong,
-        SearchResultVideo, TopResult, TopResultType,
+        SearchResultCommunityPlaylist, SearchResultEpisode, SearchResultFeaturedPlaylist,
+        SearchResultSong, SearchResultVideo, TopResult, TopResultType,
     },
 };
 
@@ -54,6 +54,20 @@ impl From<SearchResultArtist> for Item {
             content_type: ContentType::Artist,
             title: r.artist,
             subtitle: r.subscribers,
+            thumbnail: r.thumbnails.last().map(|t| t.url.clone()),
+            duration: None,
+            queue_id: None,
+        }
+    }
+}
+
+impl From<SearchResultEpisode> for Item {
+    fn from(r: SearchResultEpisode) -> Self {
+        Item {
+            id: r.episode_id.get_raw().to_string(),
+            content_type: ContentType::Track,
+            title: r.title,
+            subtitle: Some(r.channel_name),
             thumbnail: r.thumbnails.last().map(|t| t.url.clone()),
             duration: None,
             queue_id: None,
@@ -396,6 +410,17 @@ pub fn convert_search_results(results: ytmapi_rs::parse::SearchResults) -> Searc
         });
     }
 
+    // Episodes are playable by their episode/video ID. Podcasts and profiles
+    // remain unsupported until their distinct browse query paths exist.
+    if !results.episodes.is_empty() {
+        let items: Vec<Item> = results.episodes.into_iter().map(Item::from).collect();
+        sections.push(SearchSection {
+            key: "episodes".to_string(),
+            title: "Episodes".to_string(),
+            items,
+        });
+    }
+
     // Featured playlists
     if !results.featured_playlists.is_empty() {
         let items: Vec<Item> = results.featured_playlists.into_iter().map(Item::from).collect();
@@ -555,5 +580,62 @@ mod tests {
             !result.sections.iter().any(|s| s.key == "playlists"),
             "Section with empty-id playlists should be omitted"
         );
+    }
+
+    #[test]
+    fn test_all_basic_search_categories_survive_conversion_and_domain_projection() {
+        // Episode values copied from the captured Q1 parsed result.
+        let json = r#"{
+            "top_results": [],
+            "artists": [{"artist":"Artist","browse_id":"artist-id","thumbnails":[]}],
+            "albums": [{"title":"Album","artist":"Singer","year":"2024","explicit":"NotExplicit","album_id":"album-id","album_type":"Album","thumbnails":[]}],
+            "featured_playlists": [],
+            "community_playlists": [{"Playlist":{"title":"Playlist","author":"Author","views":"1 view","playlist_id":"playlist-id","thumbnails":[]}}],
+            "songs": [{"title":"Song","artist":"Singer","duration":"3:00","plays":"1 play","explicit":"NotExplicit","video_id":"song-id","thumbnails":[]}],
+            "videos": [{"Video":{"title":"Video","channel_name":"Channel","video_id":"video-id","views":"1 view","length":"2:00","thumbnails":[]}}],
+            "podcasts": [],
+            "episodes": [{"title":"【纯享版】李宇春吉他弹唱经典神曲《Don't Break My Heart》！","date":{"Recorded":{"date":"May 30"}},"channel_name":"ZJSTV Music Channel-Welcome to subscribe-","episode_id":"l2XIE4384yE","thumbnails":[]}],
+            "profiles": []
+        }"#;
+        let source: ytmapi_rs::parse::SearchResults = serde_json::from_str(json).expect("parse");
+        let result = convert_search_results(source);
+
+        let find = |key: &str| result.sections.iter().find(|s| s.key == key).unwrap();
+        assert_eq!(find("songs").items[0].id, "song-id");
+        assert_eq!(find("videos").items[0].id, "video-id");
+        assert_eq!(find("artists").items[0].id, "artist-id");
+        assert_eq!(find("albums").items[0].id, "album-id");
+        assert_eq!(find("playlists").items[0].id, "playlist-id");
+        let episode = &find("episodes").items[0];
+        assert_eq!(episode.id, "l2XIE4384yE");
+        assert_eq!(episode.title, "【纯享版】李宇春吉他弹唱经典神曲《Don't Break My Heart》！");
+        assert_eq!(episode.subtitle.as_deref(), Some("ZJSTV Music Channel-Welcome to subscribe-"));
+        assert_eq!(episode.content_type, ContentType::Track);
+        // Exercise the exact API-to-domain projection used by search_items.
+        let domain = crate::domain::search::SearchResults::from(result);
+        let episode = domain.sections.iter().find(|s| s.key == "episodes").unwrap();
+        assert_eq!(episode.items.len(), 1);
+        match &episode.items[0] {
+            crate::domain::search::SearchItem::Playable(
+                crate::domain::search::PlayableItem::Song(song),
+            ) => {
+                assert_eq!(song.video_id, "l2XIE4384yE");
+                assert_eq!(song.title, "【纯享版】李宇春吉他弹唱经典神曲《Don't Break My Heart》！");
+                assert_eq!(song.artist, "ZJSTV Music Channel-Welcome to subscribe-");
+            }
+            other => panic!("episode should be playable in UI projection: {other:?}"),
+        }
+        let ui_item = crate::domain::MediaItem::from(episode.items[0].clone());
+        match ui_item {
+            crate::domain::MediaItem::Track(track) => {
+                assert_eq!(track.id, "l2XIE4384yE");
+                assert_eq!(track.title, "【纯享版】李宇春吉他弹唱经典神曲《Don't Break My Heart》！");
+            }
+            other => panic!("episode should remain a UI track: {other:?}"),
+        }
+        assert_eq!(domain.total_items(), 6);
+        for key in ["songs", "videos", "artists", "albums", "playlists", "episodes"] {
+            assert_eq!(domain.sections.iter().find(|s| s.key == key).unwrap().items.len(), 1);
+        }
     }
 }

@@ -441,7 +441,6 @@ impl<'a> QueueMutator<'a> {
     pub fn play_id_from_start(&self, id: u32) {
         self.run_backend_queue_query("queue_play_from_start_action", move |client| {
             client.play_id(id)?;
-            client.seek_current(crate::mpd::commands::SeekPosition::Absolute(0.0))?;
             Ok(())
         });
     }

@@ -8,7 +8,11 @@
 //! - `QueryResult`: Enum of all possible query responses
 //! - `ClientRequest`: Unified request type for the backend channel
 
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashMap,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 use anyhow::Result;
 use bon::Builder;
@@ -24,6 +28,7 @@ use crate::{
     domain::{MediaItem, Song, Status},
     mpd::commands::{Decoder, IdleEvent, Volume},
     shared::macros::try_skip,
+    shared::id::Id,
     ui::{dir_or_song::DirOrSong, dirstack::Path},
 };
 
@@ -41,6 +46,38 @@ pub(crate) struct Query {
     pub target: Option<PaneType>,
     #[debug(skip)]
     pub callback: Box<dyn FnOnce(&mut BackendDispatcher<'_>) -> Result<QueryResult> + Send>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ScopedSearchRole {
+    Suggestion,
+    Explicit,
+}
+
+pub(crate) struct ScopedSearch {
+    pub owner: Id,
+    pub generation: u64,
+    pub epoch: Arc<AtomicU64>,
+    pub role: ScopedSearchRole,
+    pub callback: Box<dyn FnOnce(&mut BackendDispatcher<'_>) -> Result<QueryResult> + Send>,
+}
+
+impl std::fmt::Debug for ScopedSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedSearch")
+            .field("owner", &self.owner)
+            .field("generation", &self.generation)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct ScopedSearchCompletion {
+    pub owner: Id,
+    pub generation: u64,
+    pub epoch: Arc<AtomicU64>,
+    pub role: ScopedSearchRole,
+    pub result: QueryResult,
 }
 
 /// A synchronous query that blocks until the result is available
@@ -143,6 +180,7 @@ pub(crate) enum QueryResult {
 #[allow(unused)]
 pub(crate) enum ClientRequest {
     Query(Query),
+    ScopedSearch(ScopedSearch),
     QuerySync(QuerySync),
     Command(PlayerCommand),
 }

@@ -537,8 +537,8 @@ fn play_position_sync_with_services(
                 coordinator.lock().swap_current_track_to_direct_fallback(&track.track_id);
             }
 
-            if let Err(e) = playback.playlist_append_input(&decision.input) {
-                log::error!("Failed to append to playlist: {}", e);
+            if let Err(e) = playback.playlist_append_input_play(&decision.input) {
+                log::error!("Failed to append and start playback: {}", e);
                 return ServerResponse::Error(format!("Failed to append stream: {}", e));
             }
 
@@ -579,18 +579,9 @@ fn play_position_sync_with_services(
         log::warn!("Failed to set media title: {}", e);
     }
 
-    match playback.playlist_play_index(0) {
-        Ok(_) => {
-            log::info!("Playing position {} (prefetched {} tracks)", pos, plan.tracks.len());
-            state_tracker.force_set(PlaybackState::Playing);
-            ServerResponse::Ok
-        }
-        Err(e) => {
-            log::error!("Failed to play playlist index 0: {}", e);
-            state_tracker.force_set(PlaybackState::Idle);
-            ServerResponse::Error(e.to_string())
-        }
-    }
+    log::info!("Playing position {} (prefetched {} tracks)", pos, plan.tracks.len());
+    state_tracker.force_set(PlaybackState::Playing);
+    ServerResponse::Ok
 }
 
 // ============================================================================

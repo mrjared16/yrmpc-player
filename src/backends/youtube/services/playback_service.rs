@@ -576,6 +576,20 @@ impl PlaybackService {
         Ok(())
     }
 
+    /// Append input and start playback immediately.
+    ///
+    /// This is preferred for starting a freshly rebuilt playlist because it
+    /// avoids a follow-up playlist-play-index command, which may not be
+    /// supported by older MPV builds.
+    pub fn playlist_append_input_play(&self, input: &MpvInput) -> Result<()> {
+        self.apply_mpv_args(&input.mpv_args)?;
+
+        let url_preview = if input.url.len() > 100 { &input.url[..100] } else { &input.url };
+        log::info!("[PLAYBACK] playlist_append_input_play url=\"{}...\"", url_preview);
+        self.mpv.lock().send_command(vec!["loadfile", &input.url, "append-play"])?;
+        Ok(())
+    }
+
     /// Append URL and start playing it immediately.
     /// Equivalent to adding to playlist then playing the new entry.
     pub fn playlist_append_play(&self, url: &str) -> Result<()> {

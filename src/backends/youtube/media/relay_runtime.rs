@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -26,6 +26,11 @@ use crate::backends::youtube::url_resolver::{
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 10);
 
+/// Monotonic per-session budget of failed upstream recovery attempts.
+/// Shared by in-request partial retries and reconnecting clients so a
+/// short-body/EOF loop cannot keep re-fetching forever.
+const MAX_UPSTREAM_RECOVERY_ATTEMPTS: usize = 12;
+
 #[derive(Debug)]
 struct RelaySessionRecord {
     spec: RelaySessionSpec,
@@ -35,6 +40,9 @@ struct RelaySessionRecord {
     active_connection: bool,
     recovery_attempts: u8,
     switched_extractor: bool,
+    /// Shared with the per-request context so partial in-request retries and
+    /// fresh Range reconnects consume the same finite budget.
+    recovery_budget: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +54,7 @@ struct RelayRequestContext {
     strategy: &'static str,
     upstream_host: String,
     upstream_url: String,
+    recovery_budget: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -159,6 +168,7 @@ impl RelayRuntime {
                 active_connection: false,
                 recovery_attempts: 0,
                 switched_extractor: false,
+                recovery_budget: Arc::new(AtomicUsize::new(MAX_UPSTREAM_RECOVERY_ATTEMPTS)),
             },
         );
 
@@ -244,6 +254,24 @@ fn handle_connection(
         return Ok(());
     }
 
+    // A session that burnt its recovery budget must not fetch upstream again.
+    if entry.recovery_budget.load(Ordering::SeqCst) == 0 {
+        entry.active_connection = false;
+        entry.spec.state = RelaySessionState::Failed;
+        log::warn!(
+            "[RELAY] rejecting reconnect: upstream recovery budget exhausted session={} track={}",
+            session_key,
+            entry.spec.track_id,
+        );
+        write_plain_response(
+            &mut writer,
+            502,
+            "Bad Gateway",
+            b"relay upstream recovery budget exhausted",
+        )?;
+        return Ok(());
+    }
+
     entry.expires_at = Instant::now() + SESSION_TTL;
 
     let range_header = request.header("range");
@@ -261,6 +289,7 @@ fn handle_connection(
         }
     };
 
+    let recovery_budget = Arc::clone(&entry.recovery_budget);
     entry.spec.state = RelaySessionState::Streaming;
     let mut spec = entry.spec.clone();
     drop(entry);
@@ -274,6 +303,7 @@ fn handle_connection(
         strategy: relay_strategy_label(&strategy),
         upstream_host: upstream_host(&spec.upstream.url),
         upstream_url: spec.upstream.url.clone(),
+        recovery_budget,
     };
 
     log::info!(
@@ -313,10 +343,20 @@ fn handle_connection(
                 entry.expires_at = Instant::now() + SESSION_TTL;
             }
             Some(RelayStreamFailureKind::Retryable) | Some(RelayStreamFailureKind::ExpiredUrl) => {
-                entry.spec.state = RelaySessionState::AwaitingRequest;
-                entry.expires_at = Instant::now() + SESSION_TTL;
+                let budget_exhausted = context.recovery_budget.load(Ordering::SeqCst) == 0;
+                if budget_exhausted {
+                    log::warn!(
+                        "[RELAY] upstream recovery budget exhausted: session={} track={} outcome=failed",
+                        context.session_id,
+                        context.track_id,
+                    );
+                    entry.spec.state = RelaySessionState::Failed;
+                } else {
+                    entry.spec.state = RelaySessionState::AwaitingRequest;
+                    entry.expires_at = Instant::now() + SESSION_TTL;
+                }
 
-                if matches!(failure_kind, Some(RelayStreamFailureKind::Retryable)) {
+                if !budget_exhausted && matches!(failure_kind, Some(RelayStreamFailureKind::Retryable)) {
                     log::info!(
                         "[RELAY] retryable error session={} track={} outcome=awaiting-request",
                         context.session_id,
@@ -324,7 +364,7 @@ fn handle_connection(
                     );
                 }
 
-                if matches!(failure_kind, Some(RelayStreamFailureKind::ExpiredUrl)) {
+                if !budget_exhausted && matches!(failure_kind, Some(RelayStreamFailureKind::ExpiredUrl)) {
                     if refreshed_url_in_request && entry.recovery_attempts == 0 {
                         entry.recovery_attempts = 1;
                     }
@@ -406,7 +446,8 @@ fn handle_connection(
                     }
                 }
             }
-            Some(RelayStreamFailureKind::Terminal) => {
+            Some(RelayStreamFailureKind::Terminal)
+            | Some(RelayStreamFailureKind::TextPlainPayload) => {
                 entry.spec.state = RelaySessionState::Failed;
             }
         }
@@ -582,6 +623,9 @@ fn stream_tee_response(
             let Some(failure) = relay_stream_failure(&err) else {
                 return Err(err);
             };
+            if failure.kind == RelayStreamFailureKind::TextPlainPayload {
+                return Err(err);
+            }
             if failure.scope != RelayStreamFailureScope::Upstream {
                 return Err(err);
             }
@@ -645,6 +689,10 @@ fn stream_upstream_with_fresh_url_recovery(
     let mut refreshed_once = false;
 
     while resume_start < end {
+        if upstream_recovery_budget_exhausted(context) {
+            return Err(upstream_recovery_exhausted_error(context, resume_start));
+        }
+
         let plans = strategy.continuation_plans(resume_start, end);
         let result = stream_upstream_with_recovery_plans(
             writer,
@@ -663,13 +711,29 @@ fn stream_upstream_with_fresh_url_recovery(
                     return Err(err);
                 };
 
+                if failure.kind == RelayStreamFailureKind::TextPlainPayload {
+                    return Err(err);
+                }
+
                 if failure.scope != RelayStreamFailureScope::Upstream {
                     return Err(err);
                 }
 
-                resume_start += failure.bytes_written;
+                // Partial progress and fresh URLs do not replenish the budget:
+                // each failed upstream attempt spends one shared token.
+                if !try_consume_upstream_recovery(context) {
+                    return Err(upstream_recovery_exhausted_error(context, resume_start));
+                }
+
+                resume_start = resume_start.saturating_add(failure.bytes_written);
                 if resume_start >= end {
                     break;
+                }
+
+                // The last token was just spent: stop before a positive-progress
+                // resume or a policy refresh can fetch with an empty budget.
+                if upstream_recovery_budget_exhausted(context) {
+                    return Err(upstream_recovery_exhausted_error(context, resume_start));
                 }
 
                 if failure.bytes_written > 0 {
@@ -816,6 +880,16 @@ fn stream_tee_upstream(
         })?;
 
     let status = response.status();
+    if status.is_success() && is_explicit_text_plain(&response) {
+        log_text_plain_rejection(&mut response, context, "tee-upstream");
+        return Err(relay_failure_with_scope(
+            RelayStreamFailureScope::Upstream,
+            RelayStreamFailureKind::TextPlainPayload,
+            0,
+            "tee upstream returned explicit text/plain payload",
+        ));
+    }
+
     let content_range = response
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -1023,11 +1097,11 @@ fn stream_upstream_with_recovery_plans(
         ) {
             Ok(bytes_written) => return Ok(bytes_written),
             Err(err) => {
-                let (failure_scope, bytes_written) = relay_stream_failure(&err)
-                    .map(|failure| (failure.scope, failure.bytes_written))
-                    .unwrap_or((RelayStreamFailureScope::Local, 0));
+                let (failure_kind, failure_scope, bytes_written) = relay_stream_failure(&err)
+                    .map(|failure| (failure.kind, failure.scope, failure.bytes_written))
+                    .unwrap_or((RelayStreamFailureKind::Terminal, RelayStreamFailureScope::Local, 0));
                 log::warn!(
-                    "[RELAY] upstream retry failed: session={} track={} host={} strategy={} client_range={:?} attempt={}/{} plan={:?} elapsed_ms={} bytes_written={} scope={:?} url={} err={}",
+                    "[RELAY] upstream retry failed: session={} track={} host={} strategy={} client_range={:?} attempt={}/{} plan={:?} elapsed_ms={} bytes_written={} scope={:?} err={:#}",
                     context.session_id,
                     context.track_id,
                     upstream_host(upstream_url),
@@ -1039,9 +1113,12 @@ fn stream_upstream_with_recovery_plans(
                     started.elapsed().as_millis(),
                     bytes_written,
                     failure_scope,
-                    upstream_url,
                     err,
                 );
+
+                if failure_kind == RelayStreamFailureKind::TextPlainPayload {
+                    return Err(err);
+                }
 
                 if failure_scope == RelayStreamFailureScope::Upstream && bytes_written > 0 {
                     return Err(err);
@@ -1077,7 +1154,14 @@ fn stream_upstream_segment(
                 start,
                 query_end,
             );
-            stream_upstream_single_query_range(writer, http_client, upstream_url, start, end)
+            stream_upstream_single_query_range(
+                writer,
+                http_client,
+                upstream_url,
+                start,
+                end,
+                context,
+            )
         }
         UpstreamReadPlan::AnchoredQueryRange { start, end } => {
             let query_end = end.saturating_sub(1);
@@ -1091,7 +1175,14 @@ fn stream_upstream_segment(
                 query_end,
                 start,
             );
-            stream_upstream_query_range_from_zero(writer, http_client, upstream_url, start, end)
+            stream_upstream_query_range_from_zero(
+                writer,
+                http_client,
+                upstream_url,
+                start,
+                end,
+                context,
+            )
         }
         UpstreamReadPlan::ChunkedQueryRange { start, end } => {
             log::info!(
@@ -1104,7 +1195,7 @@ fn stream_upstream_segment(
                 start,
                 end.saturating_sub(1),
             );
-            stream_upstream_chunked_range(writer, http_client, upstream_url, start, end)
+            stream_upstream_chunked_range(writer, http_client, upstream_url, start, end, context)
         }
     }
 }
@@ -1115,6 +1206,7 @@ fn stream_upstream_single_query_range(
     upstream_url: &str,
     start: u64,
     end: u64,
+    context: &RelayRequestContext,
 ) -> Result<u64> {
     let query_end = end.saturating_sub(1);
     let ranged_url = format!("{upstream_url}&range={start}-{query_end}");
@@ -1123,19 +1215,47 @@ fn stream_upstream_single_query_range(
             RelayStreamFailureScope::Upstream,
             RelayStreamFailureKind::Retryable,
             0,
-            format!("single query-range request to {ranged_url}: {err}"),
+            format!(
+                "query-range send failed: connect={} timeout={} redirect={}",
+                err.is_connect(), err.is_timeout(), err.is_redirect(),
+            ),
         )
     })?;
 
     let status = response.status();
-    if !status.is_success() {
-        return Err(relay_failure(
-            classify_upstream_status(status),
-            format!("single query-range request returned {status} for bytes={start}-{query_end}"),
-        ));
-    }
-
-    copy_exact(&mut response, writer, end.saturating_sub(start))
+    let result = if status.is_success() {
+        if is_explicit_text_plain(&response) {
+            log_text_plain_rejection(&mut response, context, "query-range");
+            Err(relay_failure(
+                RelayStreamFailureKind::TextPlainPayload,
+                "query-range returned explicit text/plain payload",
+            ))
+        } else {
+            copy_exact(&mut response, writer, end.saturating_sub(start))
+        }
+    } else {
+        Err(relay_failure(classify_upstream_status(status), "query-range response rejected"))
+    };
+    result.map_err(|err| {
+        let headers = response.headers();
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| {
+                value.len() <= 64
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.-+_".contains(&b))
+            });
+        let content_length = headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        err.context(format!(
+            "query-range response: status={} content_type={content_type:?} content_length={content_length:?}",
+            status.as_u16(),
+        ))
+    })
 }
 
 fn stream_upstream_query_range_from_zero(
@@ -1144,6 +1264,7 @@ fn stream_upstream_query_range_from_zero(
     upstream_url: &str,
     start: u64,
     end: u64,
+    context: &RelayRequestContext,
 ) -> Result<u64> {
     let query_end = end.saturating_sub(1);
     let ranged_url = format!("{upstream_url}&range=0-{query_end}");
@@ -1152,11 +1273,18 @@ fn stream_upstream_query_range_from_zero(
             RelayStreamFailureScope::Upstream,
             RelayStreamFailureKind::Retryable,
             0,
-            format!("anchored query-range request to {ranged_url}: {err}"),
+            format!("anchored query-range request failed: {}", err.without_url()),
         )
     })?;
 
     let status = response.status();
+    if status.is_success() && is_explicit_text_plain(&response) {
+        log_text_plain_rejection(&mut response, context, "anchored-query-range");
+        return Err(relay_failure(
+            RelayStreamFailureKind::TextPlainPayload,
+            "anchored query-range returned explicit text/plain payload",
+        ));
+    }
     if !status.is_success() {
         return Err(relay_failure(
             classify_upstream_status(status),
@@ -1178,6 +1306,7 @@ fn stream_upstream_chunked_range(
     upstream_url: &str,
     start: u64,
     end: u64,
+    context: &RelayRequestContext,
 ) -> Result<u64> {
     let total = end.saturating_sub(start);
     let mut pos = start;
@@ -1194,11 +1323,22 @@ fn stream_upstream_chunked_range(
                 RelayStreamFailureScope::Upstream,
                 RelayStreamFailureKind::Retryable,
                 total_written,
-                format!("chunked range request chunk {chunk_num}: {err}"),
+                format!("chunked range request chunk {chunk_num}: {}", err.without_url()),
             )
         })?;
 
         let status = response.status();
+        if status.is_success() && is_explicit_text_plain(&response) {
+            log_text_plain_rejection(&mut response, context, "chunked-query-range");
+            return Err(relay_failure_with_scope(
+                RelayStreamFailureScope::Upstream,
+                RelayStreamFailureKind::TextPlainPayload,
+                total_written,
+                format!(
+                    "chunked &range= returned explicit text/plain at chunk {chunk_num} (pos={pos})"
+                ),
+            ));
+        }
         if !status.is_success() {
             return Err(relay_failure(
                 classify_upstream_status(status),
@@ -1372,6 +1512,9 @@ enum RelayStreamFailureKind {
     Retryable,
     ExpiredUrl,
     Terminal,
+    /// Successful response whose explicit `text/plain` content type proves it
+    /// is not audio. Terminal, and never eligible for retry or URL refresh.
+    TextPlainPayload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1421,6 +1564,119 @@ fn relay_stream_failure(err: &anyhow::Error) -> Option<RelayStreamFailure> {
     })
 }
 
+/// Upper bound for diagnostic inspection of a rejected `text/plain` body.
+/// The relay's blocking client has no read timeout, so only bodies with a
+/// known, small declared length are ever read.
+const TEXT_PLAIN_DIAGNOSTIC_CAP: u64 = 4 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectedBodyKind {
+    Url { trusted_googlevideo: bool },
+    Text,
+    NotInspected,
+}
+
+impl RejectedBodyKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Url { trusted_googlevideo: true } => "url(trusted-googlevideo)",
+            Self::Url { trusted_googlevideo: false } => "url(untrusted)",
+            Self::Text => "text-redacted",
+            Self::NotInspected => "not-inspected",
+        }
+    }
+}
+
+/// Pure media-type check: case-insensitive, parameters ignored, lookalikes
+/// such as `text/plainish` rejected.
+fn is_text_plain_media_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(str::trim)
+        .map_or(false, |media_type| media_type.eq_ignore_ascii_case("text/plain"))
+}
+
+fn is_explicit_text_plain(response: &reqwest::blocking::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map_or(false, is_text_plain_media_type)
+}
+
+/// Classify a bounded body prefix without ever exposing its contents.
+fn classify_rejected_body(prefix: &[u8]) -> RejectedBodyKind {
+    if prefix.is_empty() {
+        return RejectedBodyKind::NotInspected;
+    }
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return RejectedBodyKind::Text;
+    };
+    let Ok(url) = reqwest::Url::parse(text.trim()) else {
+        return RejectedBodyKind::Text;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return RejectedBodyKind::Text;
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    RejectedBodyKind::Url {
+        trusted_googlevideo: host == "googlevideo.com" || host.ends_with(".googlevideo.com"),
+    }
+}
+
+/// Safe single-line diagnostic: classification plus bounded size/read
+/// metadata only. No body bytes, URL, query, or token is ever included.
+fn text_plain_diagnostic(
+    prefix: &[u8],
+    content_length: Option<u64>,
+    truncated: bool,
+    read_error: Option<std::io::ErrorKind>,
+) -> String {
+    format!(
+        "body_kind={} content_length={} inspected_bytes={} truncated={} read_error={}",
+        classify_rejected_body(prefix).label(),
+        content_length.map_or_else(|| "unknown".to_string(), |len| len.to_string()),
+        prefix.len(),
+        truncated,
+        read_error.map_or_else(|| "none".to_string(), |err| format!("{err:?}")),
+    )
+}
+
+fn log_text_plain_rejection(
+    response: &mut reqwest::blocking::Response,
+    context: &RelayRequestContext,
+    site: &str,
+) {
+    let content_length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+
+    let mut prefix = Vec::new();
+    let mut truncated = false;
+    let mut read_error = None;
+    if content_length.map_or(false, |len| len <= TEXT_PLAIN_DIAGNOSTIC_CAP) {
+        match response.by_ref().take(TEXT_PLAIN_DIAGNOSTIC_CAP + 1).read_to_end(&mut prefix) {
+            Ok(_) => truncated = prefix.len() as u64 > TEXT_PLAIN_DIAGNOSTIC_CAP,
+            Err(err) => read_error = Some(err.kind()),
+        }
+    } else {
+        // Skip inspection when the declared body size is unknown or large.
+        truncated = true;
+    }
+
+    log::warn!(
+        "[RELAY] rejecting explicit text/plain upstream response: session={} track={} site={} status={} diagnostic={}",
+        context.session_id,
+        context.track_id,
+        site,
+        response.status().as_u16(),
+        text_plain_diagnostic(&prefix, content_length, truncated, read_error),
+    );
+}
+
 fn classify_upstream_status(status: reqwest::StatusCode) -> RelayStreamFailureKind {
     if status == reqwest::StatusCode::FORBIDDEN {
         RelayStreamFailureKind::ExpiredUrl
@@ -1437,7 +1693,12 @@ fn classify_upstream_status(status: reqwest::StatusCode) -> RelayStreamFailureKi
 fn classify_stream_error(err: &anyhow::Error) -> RelayStreamFailureKind {
     for cause in err.chain() {
         if let Some(failure) = cause.downcast_ref::<RelayStreamFailure>() {
-            return failure.kind;
+            return match failure.kind {
+                // Only this specific failure is terminal; all other terminal
+                // status fallbacks keep their existing behavior.
+                RelayStreamFailureKind::TextPlainPayload => RelayStreamFailureKind::Terminal,
+                kind => kind,
+            };
         }
 
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
@@ -1463,6 +1724,34 @@ fn classify_stream_error(err: &anyhow::Error) -> RelayStreamFailureKind {
     }
 
     RelayStreamFailureKind::Terminal
+}
+
+/// Spend one attempt from the session's shared upstream recovery budget.
+/// Returns false once the budget is empty, so callers must stop retrying.
+fn try_consume_upstream_recovery(context: &RelayRequestContext) -> bool {
+    context
+        .recovery_budget
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+        .is_ok()
+}
+
+fn upstream_recovery_budget_exhausted(context: &RelayRequestContext) -> bool {
+    context.recovery_budget.load(Ordering::SeqCst) == 0
+}
+
+fn upstream_recovery_exhausted_error(context: &RelayRequestContext, offset: u64) -> anyhow::Error {
+    log::warn!(
+        "[RELAY] upstream recovery budget exhausted: session={} track={} offset={} limit={}",
+        context.session_id,
+        context.track_id,
+        offset,
+        MAX_UPSTREAM_RECOVERY_ATTEMPTS,
+    );
+    // No upstream URL here: stream URLs carry short-lived secrets.
+    relay_failure(
+        RelayStreamFailureKind::Terminal,
+        format!("upstream recovery budget exhausted at offset {offset}; stopping relay retries"),
+    )
 }
 
 #[derive(Debug)]
@@ -1555,11 +1844,11 @@ fn write_range_unsatisfiable(writer: &mut TcpStream, content_length: u64) -> Res
 mod tests {
     use std::{
         io::{Read, Write},
-        net::{Shutdown, TcpListener, TcpStream},
+        net::{Shutdown, SocketAddr, TcpListener, TcpStream},
         path::PathBuf,
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -1568,17 +1857,19 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        RANGE_CHUNK_SIZE, RelayRequestContext, RelayRuntime, copy_exact, discard_exact,
-        extract_session_id_from_path, promote_tee_prefix_to_cache, stream_tee_response,
-        stream_tee_upstream, stream_upstream_segment, stream_upstream_with_fresh_url_recovery,
-        stream_upstream_with_recovery_plans,
+        MAX_UPSTREAM_RECOVERY_ATTEMPTS, RANGE_CHUNK_SIZE, RelayRequestContext, RelayRuntime,
+        TEXT_PLAIN_DIAGNOSTIC_CAP, classify_rejected_body, copy_exact, discard_exact,
+        extract_session_id_from_path, is_text_plain_media_type, promote_tee_prefix_to_cache,
+        stream_tee_response, stream_tee_upstream, stream_upstream_segment,
+        stream_upstream_with_fresh_url_recovery, stream_upstream_with_recovery_plans,
+        text_plain_diagnostic,
     };
     use crate::backends::youtube::{
         audio::{CacheConfig, cache::AudioCache},
         config::ExtractorType,
         extractor::{CachedExtractor, Extractor},
         media::{
-            RelayByteRange, RelayPlayStrategy, RelayResponsePlan, RelaySessionSpec,
+            PreparedMedia, RelayByteRange, RelayPlayStrategy, RelayResponsePlan, RelaySessionSpec,
             RelaySessionState, RelayStagedArtifact, RelayTeePrefix, RelayTransportContract,
             RelayUpstreamStream, UpstreamReadPlan,
         },
@@ -1618,6 +1909,15 @@ mod tests {
         stream.write_all(body).expect("write response body");
     }
 
+    fn write_text_plain_response(stream: &mut TcpStream, content_type: &str, body: &[u8]) {
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).expect("write text/plain response headers");
+        stream.write_all(body).expect("write text/plain response body");
+    }
+
     fn parse_query_range(request_line: &str) -> Option<(u64, u64)> {
         let target = request_line.split_whitespace().nth(1)?;
         let range_idx = target.find("&range=")?;
@@ -1638,6 +1938,7 @@ mod tests {
             strategy: "cache-hit",
             upstream_host: "example.com".to_string(),
             upstream_url: "https://example.com/videoplayback?id=track-123".to_string(),
+            recovery_budget: Arc::new(AtomicUsize::new(MAX_UPSTREAM_RECOVERY_ATTEMPTS)),
         }
     }
 
@@ -2445,6 +2746,397 @@ mod tests {
         assert_eq!(stale_requests.load(Ordering::SeqCst), 2);
         assert_eq!(fresh_calls.load(Ordering::SeqCst), 1);
 
+        server.join().expect("join upstream server");
+    }
+
+    #[test]
+    fn relay_reconnect_loop_stops_after_bounded_upstream_failures() {
+        // Mock the observed pathology: upstream answers 200 with a body far
+        // shorter than the requested range, then closes (successful-body EOF).
+        const SHORT_BODY_LEN: usize = 16;
+
+        let upstream_requests = Arc::new(AtomicUsize::new(0));
+        let upstream_requests_server = Arc::clone(&upstream_requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream listener");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        upstream_listener.set_nonblocking(true).expect("set upstream listener nonblocking");
+
+        let server = thread::spawn(move || {
+            let body = vec![7u8; SHORT_BODY_LEN];
+            while !stop_server.load(Ordering::SeqCst) {
+                match upstream_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        upstream_requests_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_http_request(&mut stream);
+                        write_http_response(&mut stream, "200 OK", &body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let prefix_path = temp_dir.path().join("prefix.webm");
+        std::fs::write(&prefix_path, vec![7u8; 64]).expect("write staged prefix");
+        let prepared = PreparedMedia::StagedPrefix {
+            path: prefix_path,
+            bytes: 64,
+            url: format!("http://{upstream_addr}/videoplayback?foo=bar"),
+            content_length: 1024,
+        };
+        let runtime = RelayRuntime::start().expect("start relay runtime");
+        let input = runtime.register_session("track-loop", &prepared).expect("register session");
+        let path = reqwest::Url::parse(&input.url).expect("parse endpoint").path().to_string();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=64-\r\nConnection: close\r\n\r\n"
+        );
+
+        // First client request drives the short-body/EOF loop. A healthy
+        // implementation must stop fetching after a bounded number of attempts.
+        let mut client = TcpStream::connect(runtime.listen_addr).expect("connect relay");
+        client.set_read_timeout(Some(Duration::from_millis(700))).expect("set read timeout");
+        client.write_all(request.as_bytes()).expect("write relay request");
+        let mut first_response = Vec::new();
+        client.read_to_end(&mut first_response).expect("read truncated relay response");
+        drop(client);
+
+        let requests_after_first = upstream_requests.load(Ordering::SeqCst);
+        assert_eq!(
+            requests_after_first,
+            MAX_UPSTREAM_RECOVERY_ATTEMPTS,
+            "short-body loop must spend exactly one token per upstream request"
+        );
+        assert!(
+            first_response.starts_with(b"HTTP/1.1 200 OK")
+                || first_response.starts_with(b"HTTP/1.1 206 Partial Content"),
+            "expected streamed response, got {:?}",
+            String::from_utf8_lossy(&first_response[..first_response.len().min(80)])
+        );
+
+        // A fresh Range reconnect must not reset the budget or fetch again.
+        let mut client = TcpStream::connect(runtime.listen_addr).expect("reconnect relay");
+        client.set_read_timeout(Some(Duration::from_secs(1))).expect("set reconnect timeout");
+        client.write_all(request.as_bytes()).expect("write reconnect request");
+        let mut second_response = Vec::new();
+        client.read_to_end(&mut second_response).expect("read terminal response");
+        drop(client);
+
+        assert!(
+            second_response.starts_with(b"HTTP/1.1 502"),
+            "exhausted session must reject reconnect, got {:?}",
+            String::from_utf8_lossy(&second_response[..second_response.len().min(120)])
+        );
+        assert_eq!(
+            upstream_requests.load(Ordering::SeqCst),
+            requests_after_first,
+            "exhausted session must not fetch from upstream again"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join upstream server");
+    }
+
+    #[test]
+    fn relay_reconnect_failures_share_one_session_budget() {
+        // Each reconnect cycle drives one 200 short-body EOF (positive
+        // progress) followed by three no-progress 503 fallbacks. A cycle
+        // spends two shared tokens: one for the byte-producing failure and
+        // one for the exhausted fallback chain. No resolver is involved, so
+        // no fresh extraction can replenish the budget.
+        const SHORT_BODY_LEN: usize = 16;
+        const REQUESTS_PER_CYCLE: usize = 4;
+        const CYCLES: usize = MAX_UPSTREAM_RECOVERY_ATTEMPTS / 2;
+        const PREFIX_LEN: u64 = 64;
+
+        let upstream_requests = Arc::new(AtomicUsize::new(0));
+        let upstream_requests_server = Arc::clone(&upstream_requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream listener");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        upstream_listener.set_nonblocking(true).expect("set upstream listener nonblocking");
+
+        let server = thread::spawn(move || {
+            let short_body = vec![7u8; SHORT_BODY_LEN];
+            while !stop_server.load(Ordering::SeqCst) {
+                match upstream_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let idx = upstream_requests_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_http_request(&mut stream);
+                        if idx % REQUESTS_PER_CYCLE == 0 {
+                            write_http_response(&mut stream, "200 OK", &short_body);
+                        } else {
+                            write_http_response(&mut stream, "503 Service Unavailable", b"");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let prefix_path = temp_dir.path().join("prefix.webm");
+        std::fs::write(&prefix_path, vec![7u8; PREFIX_LEN as usize]).expect("write staged prefix");
+        let prepared = PreparedMedia::StagedPrefix {
+            path: prefix_path,
+            bytes: PREFIX_LEN,
+            url: format!("http://{upstream_addr}/videoplayback?foo=bar"),
+            content_length: 1024,
+        };
+        let runtime = RelayRuntime::start().expect("start relay runtime");
+        let input = runtime.register_session("track-reconnects", &prepared).expect("register session");
+        let path = reqwest::Url::parse(&input.url).expect("parse endpoint").path().to_string();
+
+        let mut offset = PREFIX_LEN;
+        for cycle in 0..CYCLES {
+            let mut client = TcpStream::connect(runtime.listen_addr).expect("connect relay");
+            client.set_read_timeout(Some(Duration::from_secs(2))).expect("set read timeout");
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={offset}-\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).expect("write relay request");
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).expect("read truncated relay response");
+            drop(client);
+
+            assert!(
+                response.starts_with(b"HTTP/1.1 206 Partial Content"),
+                "cycle {cycle}: expected 206, got {:?}",
+                String::from_utf8_lossy(&response[..response.len().min(80)])
+            );
+            let header_end = response
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("response header terminator")
+                + 4;
+            assert_eq!(
+                response[header_end..].len(),
+                SHORT_BODY_LEN,
+                "cycle {cycle}: response body must be truncated at the short upstream body"
+            );
+            assert_eq!(
+                upstream_requests.load(Ordering::SeqCst),
+                (cycle + 1) * REQUESTS_PER_CYCLE,
+                "cycle {cycle}: unexpected upstream fetch count"
+            );
+
+            offset += SHORT_BODY_LEN as u64;
+        }
+
+        let expected_requests = CYCLES * REQUESTS_PER_CYCLE;
+        assert_eq!(upstream_requests.load(Ordering::SeqCst), expected_requests);
+
+        // Budget is now zero: a fresh Range reconnect must be rejected before
+        // any upstream fetch, and the previous 206s must not have reset it.
+        let mut client = TcpStream::connect(runtime.listen_addr).expect("connect terminal relay");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("set terminal read timeout");
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={offset}-\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).expect("write terminal request");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).expect("read terminal response");
+        drop(client);
+
+        assert!(
+            response.starts_with(b"HTTP/1.1 502"),
+            "exhausted session must reject reconnect, got {:?}",
+            String::from_utf8_lossy(&response[..response.len().min(120)])
+        );
+        assert_eq!(
+            upstream_requests.load(Ordering::SeqCst),
+            expected_requests,
+            "exhausted session must not fetch from upstream again"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join upstream server");
+    }
+
+    #[test]
+    fn text_plain_media_type_check_ignores_case_and_parameters() {
+        assert!(is_text_plain_media_type("text/plain"));
+        assert!(is_text_plain_media_type("Text/Plain; charset=utf-8"));
+        assert!(is_text_plain_media_type(" text/plain ; charset=utf-8"));
+        assert!(!is_text_plain_media_type("application/octet-stream"));
+        assert!(!is_text_plain_media_type("text/plainish"));
+    }
+
+    #[test]
+    fn text_plain_diagnostic_classifies_without_leaking_payload() {
+        let signed = b"https://r5---sn-abc.googlevideo.com/videoplayback?expire=1999999999&si=TOPSECRET&signature=FAKE_SIGNATURE";
+        let summary = text_plain_diagnostic(signed, Some(signed.len() as u64), false, None);
+        assert!(summary.contains("body_kind=url(trusted-googlevideo)"), "{summary}");
+        assert!(!summary.contains("r5---sn-abc"), "{summary}");
+        assert!(!summary.contains("signature="), "{summary}");
+        assert!(!summary.contains("TOPSECRET"), "{summary}");
+
+        let opaque = b"opaque diagnostic text 42";
+        let summary = text_plain_diagnostic(opaque, Some(opaque.len() as u64), false, None);
+        assert!(summary.contains("body_kind=text-redacted"), "{summary}");
+        assert!(!summary.contains("opaque diagnostic text"), "{summary}");
+
+        let summary = text_plain_diagnostic(&[], None, true, None);
+        assert!(summary.contains("body_kind=not-inspected"), "{summary}");
+        assert!(summary.contains("content_length=unknown"), "{summary}");
+        assert!(summary.contains("truncated=true"), "{summary}");
+
+        assert_eq!(TEXT_PLAIN_DIAGNOSTIC_CAP, 4 * 1024);
+        assert_eq!(classify_rejected_body(&[]), super::RejectedBodyKind::NotInspected);
+    }
+
+    fn text_plain_upstream_mock(
+        body: &'static [u8],
+    ) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let upstream_requests = Arc::new(AtomicUsize::new(0));
+        let upstream_requests_server = Arc::clone(&upstream_requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream listener");
+        let addr = listener.local_addr().expect("upstream addr");
+        listener.set_nonblocking(true).expect("set upstream nonblocking");
+
+        let server = thread::spawn(move || {
+            while !stop_server.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        upstream_requests_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = read_http_request(&mut stream);
+                        write_text_plain_response(&mut stream, "Text/Plain; charset=utf-8", body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (addr, upstream_requests, stop, server)
+    }
+
+    fn read_relay_response(addr: SocketAddr, request: &str) -> Vec<u8> {
+        let mut client = TcpStream::connect(addr).expect("connect relay");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("set read timeout");
+        client.write_all(request.as_bytes()).expect("write relay request");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).expect("read relay response");
+        response
+    }
+
+    #[test]
+    fn relay_rejects_text_plain_query_response_at_boundary() {
+        // Signed-looking URL body of the kind observed in the journal: an
+        // upstream that answers 200 text/plain but is treated as audio.
+        let signed_body = b"https://r5---sn-abc.googlevideo.com/videoplayback?expire=1999999999&si=TOPSECRET&signature=FAKE_SIGNATURE";
+        let (addr, requests, stop, server) = text_plain_upstream_mock(signed_body);
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let prefix_path = temp_dir.path().join("prefix.webm");
+        std::fs::write(&prefix_path, vec![7u8; 64]).expect("write staged prefix");
+        let prepared = PreparedMedia::StagedPrefix {
+            path: prefix_path,
+            bytes: 64,
+            url: format!("http://{addr}/videoplayback?signature=UPSTREAM_SIGNATURE"),
+            content_length: 1024,
+        };
+        let runtime = RelayRuntime::start().expect("start relay runtime");
+        let input = runtime.register_session("track-text-plain", &prepared).expect("register");
+        let path = reqwest::Url::parse(&input.url).expect("parse endpoint").path().to_string();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=64-\r\nConnection: close\r\n\r\n"
+        );
+
+        let response = read_relay_response(runtime.listen_addr, &request);
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK")
+                || response.starts_with(b"HTTP/1.1 206 Partial Content"),
+            "expected streamed headers, got {:?}",
+            String::from_utf8_lossy(&response[..response.len().min(80)])
+        );
+        let header_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response header terminator")
+            + 4;
+        assert_eq!(&response[header_end..], b"", "text/plain body must not reach MPV");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "text/plain rejection must not retry across recovery plans or refresh the URL"
+        );
+
+        let reconnect = read_relay_response(runtime.listen_addr, &request);
+        assert!(
+            reconnect.starts_with(b"HTTP/1.1 502"),
+            "terminal reconnect expected, got {:?}",
+            String::from_utf8_lossy(&reconnect[..reconnect.len().min(120)])
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "terminal session must not fetch upstream again"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join upstream server");
+    }
+
+    #[test]
+    fn relay_rejects_text_plain_tee_response_at_boundary() {
+        let signed_body = b"https://r5---sn-abc.googlevideo.com/videoplayback?expire=1999999999&si=TOPSECRET&signature=FAKE_SIGNATURE";
+        let (addr, requests, stop, server) = text_plain_upstream_mock(signed_body);
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let prefix_path = temp_dir.path().join("tee-prefix.webm");
+        let prepared = PreparedMedia::StreamAndCache {
+            url: format!("http://{addr}/videoplayback?signature=UPSTREAM_SIGNATURE"),
+            content_length: 1024,
+            prefix_path: prefix_path.clone(),
+            prefix_size: 256,
+        };
+        let runtime = RelayRuntime::start().expect("start relay runtime");
+        let input = runtime.register_session("track-text-plain-tee", &prepared).expect("register");
+        let path = reqwest::Url::parse(&input.url).expect("parse endpoint").path().to_string();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+        );
+
+        let response = read_relay_response(runtime.listen_addr, &request);
+        let header_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response header terminator")
+            + 4;
+        assert_eq!(&response[header_end..], b"", "text/plain body must not reach MPV");
+        assert!(!prefix_path.exists(), "text/plain body must not be cached as prefix");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "text/plain tee rejection must not resume or refresh upstream"
+        );
+
+        let reconnect = read_relay_response(runtime.listen_addr, &request);
+        assert!(
+            reconnect.starts_with(b"HTTP/1.1 502"),
+            "terminal reconnect expected, got {:?}",
+            String::from_utf8_lossy(&reconnect[..reconnect.len().min(120)])
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "terminal session must not fetch upstream again"
+        );
+
+        stop.store(true, Ordering::SeqCst);
         server.join().expect("join upstream server");
     }
 }

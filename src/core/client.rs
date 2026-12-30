@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::Builder,
     time::Duration,
@@ -67,6 +67,60 @@ fn should_skip_request(buffer: &VecDeque<ClientRequest>, request: &ClientRequest
             false
         }
     })
+}
+
+fn scoped_search_is_stale(request: &ClientRequest) -> bool {
+    match request {
+        ClientRequest::ScopedSearch(search) => {
+            search.epoch.load(Ordering::Acquire) != search.generation
+        }
+        _ => false,
+    }
+}
+
+fn run_if_current<T>(epoch: &AtomicU64, generation: u64, run: impl FnOnce() -> T) -> Option<T> {
+    (epoch.load(Ordering::Acquire) == generation).then(run)
+}
+
+/// Select work without crossing an ordinary request barrier. Explicit search
+/// cancels stale same-owner suggestions wherever queued, but never moves other
+/// requests. It may pass only a consecutive prefix of suggestions.
+fn select_next_request(buffer: &mut VecDeque<ClientRequest>) -> Option<ClientRequest> {
+    buffer.retain(|request| !scoped_search_is_stale(request));
+
+    let explicit = buffer.iter().find_map(|request| match request {
+        ClientRequest::ScopedSearch(search)
+            if search.role == crate::backends::messaging::ScopedSearchRole::Explicit =>
+        {
+            Some((search.owner, search.generation))
+        }
+        _ => None,
+    });
+    if let Some((owner, _)) = explicit {
+        buffer.retain(|request| {
+            !matches!(request, ClientRequest::ScopedSearch(search)
+                if search.owner == owner
+                    && search.role == crate::backends::messaging::ScopedSearchRole::Suggestion)
+        });
+    }
+
+    if matches!(buffer.front(), Some(ClientRequest::ScopedSearch(search))
+        if search.role == crate::backends::messaging::ScopedSearchRole::Suggestion)
+    {
+        let prefix_len = buffer
+            .iter()
+            .take_while(|request| matches!(request, ClientRequest::ScopedSearch(search)
+                if search.role == crate::backends::messaging::ScopedSearchRole::Suggestion))
+            .count();
+        if matches!(buffer.get(prefix_len), Some(ClientRequest::ScopedSearch(search))
+            if search.role == crate::backends::messaging::ScopedSearchRole::Explicit)
+        {
+            let explicit = buffer.remove(prefix_len).expect("located explicit search");
+            buffer.push_front(explicit);
+        }
+    }
+
+    buffer.pop_front()
 }
 
 #[allow(clippy::single_match_else)]
@@ -233,11 +287,15 @@ fn client_task(
                             log::trace!(timeout:? = config.mpd_read_timeout; "Setting read timeout");
                             health!(client.set_read_timeout(Some(config.mpd_read_timeout)), "Failed to set read timeout");
 
-                            while let Some(request) = buffer.pop_front() {
+                            loop {
                                 while let Ok(request) = request_rx.try_recv() {
                                     log::trace!(count = buffer.len(), buffer:?; "Got more requests");
                                     buffer.push_back(request);
                                 }
+
+                                let Some(request) = select_next_request(&mut buffer) else {
+                                    break;
+                                };
 
                                 if should_skip_request(&buffer, &request) {
                                     log::trace!(request:?; "Skipping duplicated request");
@@ -404,6 +462,31 @@ fn handle_client_request(
             target: query.target,
             data: (query.callback)(client)?,
         }),
+        ClientRequest::ScopedSearch(search) => {
+            let Some(result) = run_if_current(&search.epoch, search.generation, || {
+                (search.callback)(client)
+            }) else {
+                return Ok(WorkDone::None);
+            };
+            let result = result?;
+            let id = match search.role {
+                crate::backends::messaging::ScopedSearchRole::Suggestion => "search_suggestions_v2",
+                crate::backends::messaging::ScopedSearchRole::Explicit => "search_v2",
+            };
+            Ok(WorkDone::QueryFinished {
+                id,
+                target: Some(crate::config::tabs::PaneType::Search),
+                data: crate::backends::messaging::QueryResult::Any(Box::new(
+                    crate::backends::messaging::ScopedSearchCompletion {
+                        owner: search.owner,
+                        generation: search.generation,
+                        epoch: search.epoch,
+                        role: search.role,
+                        result,
+                    },
+                )),
+            })
+        }
         ClientRequest::Command(command) => {
             (command.callback)(client)?;
             Ok(WorkDone::None)
@@ -455,6 +538,36 @@ fn is_superseded_error(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        backends::messaging::{
+            PlayerCommand, Query, QueryResult, QuerySync, ScopedSearch, ScopedSearchRole,
+        },
+        shared::id,
+    };
+    use crossbeam::channel::bounded;
+
+    fn scoped(owner: crate::shared::id::Id, role: ScopedSearchRole) -> ClientRequest {
+        ClientRequest::ScopedSearch(ScopedSearch {
+            owner,
+            generation: 1,
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            role,
+            callback: Box::new(|_| Ok(QueryResult::Any(Box::new(())))),
+        })
+    }
+
+    fn barrier_query() -> ClientRequest {
+        ClientRequest::Query(Query {
+            id: "barrier",
+            replace_id: None,
+            target: None,
+            callback: Box::new(|_| Ok(QueryResult::Any(Box::new(())))),
+        })
+    }
+
+    fn barrier_command() -> ClientRequest {
+        ClientRequest::Command(PlayerCommand { callback: Box::new(|_| Ok(())) })
+    }
 
     #[test]
     fn connection_error_detector_flags_broken_pipe() {
@@ -473,5 +586,109 @@ mod tests {
     fn superseded_error_detector_matches_protocol_message() {
         let err = anyhow::anyhow!(crate::backends::youtube::protocol::CLIENT_SUPERSEDED_ERROR);
         assert!(is_superseded_error(&err));
+    }
+
+    #[test]
+    fn explicit_search_cancels_same_owner_suggestion_before_selection() {
+        let owner = id::new();
+        let mut buffer = VecDeque::from([
+            scoped(owner, ScopedSearchRole::Suggestion),
+            scoped(owner, ScopedSearchRole::Explicit),
+        ]);
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { role: ScopedSearchRole::Explicit, .. }))
+        ));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn explicit_search_cancels_owner_suggestions_across_barriers_without_reordering_barriers() {
+        let owner = id::new();
+        let mut buffer = VecDeque::from([
+            scoped(owner, ScopedSearchRole::Suggestion),
+            barrier_command(),
+            scoped(owner, ScopedSearchRole::Suggestion),
+            scoped(owner, ScopedSearchRole::Explicit),
+        ]);
+        assert!(matches!(select_next_request(&mut buffer), Some(ClientRequest::Command(_))));
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { role: ScopedSearchRole::Explicit, .. }))
+        ));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn explicit_search_passes_only_a_consecutive_suggestion_prefix() {
+        let mut buffer = VecDeque::from([
+            scoped(id::new(), ScopedSearchRole::Suggestion),
+            barrier_query(),
+            scoped(id::new(), ScopedSearchRole::Explicit),
+        ]);
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { role: ScopedSearchRole::Suggestion, .. }))
+        ));
+        assert!(matches!(select_next_request(&mut buffer), Some(ClientRequest::Query(_))));
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { role: ScopedSearchRole::Explicit, .. }))
+        ));
+    }
+
+    #[test]
+    fn explicit_search_does_not_cancel_other_owners_and_can_pass_their_suggestions() {
+        let explicit_owner = id::new();
+        let other_owner = id::new();
+        let mut buffer = VecDeque::from([
+            scoped(other_owner, ScopedSearchRole::Suggestion),
+            scoped(explicit_owner, ScopedSearchRole::Explicit),
+        ]);
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { role: ScopedSearchRole::Explicit, .. }))
+        ));
+        assert!(matches!(
+            select_next_request(&mut buffer),
+            Some(ClientRequest::ScopedSearch(ScopedSearch { owner, role: ScopedSearchRole::Suggestion, .. })) if owner == other_owner
+        ));
+    }
+
+    #[test]
+    fn stale_scoped_requests_are_removed_but_query_sync_and_command_are_barriers() {
+        let owner = id::new();
+        let stale = match scoped(owner, ScopedSearchRole::Suggestion) {
+            ClientRequest::ScopedSearch(search) => {
+                search.epoch.store(2, Ordering::Release);
+                ClientRequest::ScopedSearch(search)
+            }
+            _ => unreachable!(),
+        };
+        let (tx, _rx) = bounded(1);
+        let mut buffer = VecDeque::from([
+            stale,
+            ClientRequest::QuerySync(QuerySync {
+                callback: Box::new(|_| Ok(QueryResult::Any(Box::new(())))),
+                tx,
+            }),
+            barrier_command(),
+        ]);
+        assert!(matches!(select_next_request(&mut buffer), Some(ClientRequest::QuerySync(_))));
+        assert!(matches!(select_next_request(&mut buffer), Some(ClientRequest::Command(_))));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn execution_time_epoch_check_skips_dequeued_stale_callback_and_preserves_errors() {
+        let epoch = AtomicU64::new(2);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let admitted = run_if_current(&epoch, 1, || calls.fetch_add(1, Ordering::SeqCst));
+        assert_eq!(admitted, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let current: Option<anyhow::Result<()>> =
+            run_if_current(&epoch, 2, || anyhow::bail!("transport failed"));
+        assert!(current.unwrap().is_err());
     }
 }

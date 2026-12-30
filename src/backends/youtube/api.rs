@@ -317,8 +317,6 @@ impl YouTubeApi {
         &self,
         playlist_id: &str,
     ) -> Result<super::details::PlaylistDetails> {
-        use super::details::{ArtistRef, PlaylistDetails, PlaylistRef};
-
         let api = self.api.lock();
         let api = api.as_ref().ok_or_else(|| anyhow!("API not authenticated"))?;
 
@@ -334,28 +332,31 @@ impl YouTubeApi {
 
         // First, get playlist metadata (title, description, author, etc.)
         let details_query = GetPlaylistDetailsQuery::new(PlaylistID::from_raw(&browse_playlist_id));
-        let details = self.rt.block_on(api.query(details_query))?;
+        Self::assemble_playlist(playlist_id, self.rt.block_on(api.query(details_query)), || {
+            self.browse_playlist(api, playlist_id)
+        })
+    }
 
-        // Then, get the tracks from watch playlist query
-        let tracks_query =
-            GetWatchPlaylistQuery::new_from_playlist_id(PlaylistID::from_raw(&watch_playlist_id));
-        let playlist_tracks = self.rt.block_on(api.query(tracks_query))?;
+    fn assemble_playlist(
+        playlist_id: &str,
+        metadata: ytmapi_rs::Result<ytmapi_rs::parse::GetPlaylistDetails>,
+        load_tracks: impl FnOnce() -> Result<Vec<Song>>,
+    ) -> Result<super::details::PlaylistDetails> {
+        use super::details::PlaylistDetails;
+        use ytmapi_rs::error::ErrorKind;
 
-        let mut tracks = Vec::new();
-        for track in playlist_tracks {
-            let mut s = Song::default();
-            s.uri = track.video_id.get_raw().to_string();
-            s.metadata.insert("title".into(), vec![track.title]);
-            s.metadata.insert("artist".into(), vec![track.author.clone()]);
-            if let Some(thumb) = track.thumbnails.last() {
-                s.metadata.insert("thumbnail".into(), vec![thumb.url.clone()]);
+        let details = match metadata.map_err(ytmapi_rs::Error::into_kind) {
+            Ok(details) => Some(details),
+            Err(ErrorKind::JsonParsing(err)) => {
+                log::warn!("Playlist {playlist_id}: cannot parse browse metadata; loading watch tracks: {err}");
+                None
             }
-            s.duration = Self::parse_duration(&track.duration);
-            tracks.push(s);
-        }
+            Err(kind) => return Err(ytmapi_rs::Error::from(kind).into()),
+        };
+        let tracks = load_tracks()?;
 
         // Get thumbnail from playlist metadata, fallback to first track
-        let thumbnail = details.thumbnails.last().map(|t| t.url.clone()).or_else(|| {
+        let thumbnail = details.as_ref().and_then(|d| d.thumbnails.last()).map(|t| t.url.clone()).or_else(|| {
             tracks
                 .first()
                 .and_then(|t| t.metadata.get("thumbnail").and_then(|v| v.first()).cloned())
@@ -363,12 +364,12 @@ impl YouTubeApi {
 
         Ok(PlaylistDetails {
             id: playlist_id.to_string(),
-            title: details.title,
-            artist: Some(details.author),
-            year: if details.year.is_empty() { None } else { Some(details.year) },
+            title: details.as_ref().map_or_else(|| playlist_id.to_owned(), |d| d.title.clone()),
+            artist: details.as_ref().map(|d| d.author.clone()),
+            year: details.as_ref().map(|d| d.year.clone()).filter(|s| !s.is_empty()),
             thumbnail,
             track_count: tracks.len(),
-            duration_text: if details.duration.is_empty() { None } else { Some(details.duration) },
+            duration_text: details.map(|d| d.duration).filter(|s| !s.is_empty()),
             tracks,
             featured_artists: vec![],
             related_playlists: vec![],
@@ -671,6 +672,85 @@ impl Default for YouTubeApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_details_watch_rows_allow_missing_metadata_not_missing_identity() {
+        use serde_json::json;
+        let parse = |rows: serde_json::Value| {
+            let panel = json!({"playlistPanelRenderer":{"contents":rows}});
+            let tab = json!({"tabRenderer":{"content":{"musicQueueRenderer":{"content":panel}}}});
+            let body = json!({"contents":{"singleColumnMusicWatchNextResultsRenderer":{
+                "tabbedRenderer":{"watchNextTabbedResultsRenderer":{"tabs":[tab]}}
+            }}});
+            ytmapi_rs::process_json::<_, BrowserToken>(
+                body.to_string(),
+                GetWatchPlaylistQuery::new_from_playlist_id(PlaylistID::from_raw("PLtest")),
+            )
+        };
+        let mut row = json!({"playlistPanelVideoRenderer":{
+            "title":{"runs":[{"text":"Track"}]},
+            "navigationEndpoint":{"watchEndpoint":{"videoId":"video1"}}
+        }});
+        let mut rows = vec![row.clone()];
+        row["playlistPanelVideoRenderer"]["lengthText"] = json!({"simpleText":"2:34"});
+        rows.push(row.clone());
+        row["playlistPanelVideoRenderer"]["lengthText"] = json!({"runs":[{"text":"3:11"}]});
+        rows.push(row.clone());
+        let tracks = parse(json!(rows)).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].video_id.get_raw(), "video1");
+        assert_eq!(YouTubeApi::parse_duration(&tracks[0].duration), None);
+        assert_eq!(tracks[1].duration, "2:34");
+        assert_eq!(tracks[2].duration, "3:11");
+        row["playlistPanelVideoRenderer"]["navigationEndpoint"] = json!({});
+        assert!(parse(json!([row])).is_err());
+    }
+
+    #[test]
+    fn playlist_details_play_button_is_optional() {
+        use serde_json::json;
+        for (buttons, expected) in [
+            (json!([]), "PLrequest"),
+            (json!([{"musicPlayButtonRenderer":{"playNavigationEndpoint":{"watchEndpoint":{}}}}]), "PLrequest"),
+            (json!([{"musicPlayButtonRenderer":{"playNavigationEndpoint":{"watchEndpoint":{"playlistId":"PLresponse"}}}}]), "PLresponse"),
+        ] {
+            let header = json!({
+                "title":{"runs":[{"text":"Mix"}]},
+                "straplineTextOne":{"runs":[{"text":"Author"}]},
+                "thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[]}}},
+                "subtitle":{"runs":[{"text":"2026"}]},
+                "secondSubtitle":{"runs":[{"text":"1 song"},{},{"text":"3 min"}]},
+                "buttons":buttons
+            });
+            let body = json!({"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[
+                {"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+                    {"musicResponsiveHeaderRenderer":header}
+                ]}}}}
+            ]}}});
+            let query = GetPlaylistDetailsQuery::new(PlaylistID::from_raw("VLPLrequest"));
+            let details = ytmapi_rs::process_json::<_, BrowserToken>(body.to_string(), query).unwrap();
+            assert_eq!(details.id.get_raw(), expected);
+            assert_eq!(details.title, "Mix");
+            assert_eq!(details.author, "Author");
+        }
+    }
+
+    #[test]
+    fn playlist_details_only_recovers_metadata_schema_errors() {
+        let drift = || ytmapi_rs::process_json::<_, BrowserToken>(
+            "{}".into(), GetPlaylistDetailsQuery::new(PlaylistID::from_raw("VLPLrequest")),
+        );
+        let result = YouTubeApi::assemble_playlist("PLrequest", drift(), || Ok(vec![Song::default()])).unwrap();
+        assert_eq!(result.title, "PLrequest");
+        assert_eq!(result.track_count, 1);
+        assert_eq!(result.artist, None);
+        let err = YouTubeApi::assemble_playlist("PLrequest", drift(), || Err(anyhow!("watch failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "watch failed");
+        use ytmapi_rs::error::ErrorKind;
+        for kind in [ErrorKind::Header, ErrorKind::Web { message: "offline".into() }, ErrorKind::ApiStatusFailed] {
+            assert!(YouTubeApi::assemble_playlist("PLrequest", Err(kind.into()), || panic!("unexpected watch query")).is_err());
+        }
+    }
 
     #[test]
     fn test_normalize_query_preserves_unicode() {

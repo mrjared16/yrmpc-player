@@ -18,6 +18,11 @@
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use itertools::Itertools;
+use std::{
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
+    time::Instant,
+    time::Duration,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -31,6 +36,7 @@ use crate::{
     QueryResult,
     backends::{
         BackendActions,
+        messaging::{ScopedSearch, ScopedSearchCompletion, ScopedSearchRole},
         youtube::protocol::play_intent::{ContextSource, PlayIntent},
     },
     config::{keys::CommonAction, tabs::PaneType},
@@ -38,6 +44,7 @@ use crate::{
     domain::{ContentType, DetailItem, SearchResultsContent, SearchableContent, Song},
     mpd::mpd_client::Filter,
     shared::{key_event::KeyEvent, macros::status_info, mouse_event::MouseEvent},
+    shared::id::{self, Id},
     ui::{
         Enqueue, UiEvent,
         panes::{
@@ -57,6 +64,63 @@ use crate::{
 
 const SEARCH_ID: &str = "search_v2";
 const SUGGESTIONS_ID: &str = "search_suggestions_v2";
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+fn monotonic_millis() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Debug, Default)]
+struct AutocompleteDebounce {
+    generation: u64,
+    pending: Option<(u64, String, u64)>,
+    dispatched_generation: Option<u64>,
+}
+
+impl AutocompleteDebounce {
+    fn edit(&mut self, query: String, now_ms: u64) -> (u64, bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dispatched_generation = None;
+        let should_schedule = query.chars().count() > 1;
+        self.pending = should_schedule
+            .then(|| (self.generation, query, now_ms + SEARCH_DEBOUNCE.as_millis() as u64));
+        (self.generation, should_schedule)
+    }
+
+    fn invalidate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.dispatched_generation = None;
+        self.generation
+    }
+
+    fn take_due(&mut self, generation: u64, now_ms: u64) -> Option<String> {
+        let (pending_generation, deadline) = {
+            let (pending_generation, _, deadline) = self.pending.as_ref()?;
+            (*pending_generation, *deadline)
+        };
+        if pending_generation != generation
+            || generation != self.generation
+            || now_ms < deadline
+            || self.dispatched_generation == Some(generation)
+        {
+            return None;
+        }
+        self.dispatched_generation = Some(generation);
+        self.pending.take().map(|(_, query, _)| query)
+    }
+}
+
+fn scoped_completion_is_current(
+    owner: Id,
+    generation: u64,
+    completion_epoch: u64,
+    current_owner: Id,
+    current_generation: u64,
+) -> bool {
+    owner == current_owner && generation == current_generation && completion_epoch == generation
+}
 
 /// Convert ContentType to string for logging
 fn kind_to_string(kind: ContentType) -> &'static str {
@@ -216,6 +280,10 @@ pub struct SearchPaneV2 {
     view: ContentView<SearchableContent>,
     nav_config: NavConfig,
     autocomplete: AutocompleteDropdown,
+    request_owner: Id,
+    debounce_job_id: Id,
+    request_epoch: Arc<AtomicU64>,
+    debounce: Arc<Mutex<AutocompleteDebounce>>,
 }
 
 impl SearchPaneV2 {
@@ -246,13 +314,75 @@ impl SearchPaneV2 {
             view,
             nav_config: NavConfig { scrolloff: config.scrolloff, wrap: config.wrap_navigation },
             autocomplete: AutocompleteDropdown::default(),
+            request_owner: id::new(),
+            debounce_job_id: id::new(),
+            request_epoch: Arc::new(AtomicU64::new(0)),
+            debounce: Arc::new(Mutex::new(AutocompleteDebounce::default())),
         }
     }
 
     // ========== SEARCH QUERY ==========
 
     /// Trigger search query using sectioned API (ADR-section-as-container)
-    fn search(&self, ctx: &Ctx) {
+    fn next_request_generation(&mut self) -> u64 {
+        let generation = self.debounce.lock().expect("debounce state poisoned").invalidate();
+        self.request_epoch.store(generation, Ordering::Release);
+        generation
+    }
+
+    pub(crate) fn invalidate_requests(&mut self) {
+        self.next_request_generation();
+        self.autocomplete.clear();
+    }
+
+    fn edit_query(&mut self, query: String) -> (u64, bool) {
+        self.edit_query_at(query, monotonic_millis())
+    }
+
+    fn edit_query_at(&mut self, query: String, now_ms: u64) -> (u64, bool) {
+        let (generation, should_schedule) = self
+            .debounce
+            .lock()
+            .expect("debounce state poisoned")
+            .edit(query, now_ms);
+        self.request_epoch.store(generation, Ordering::Release);
+        (generation, should_schedule)
+    }
+
+    fn schedule_suggestions(&self, ctx: &Ctx, query: String, generation: u64) {
+        let job = self.suggestion_job(query, generation, ctx.client_request_sender.clone());
+        ctx.scheduler.schedule_replace(self.debounce_job_id, SEARCH_DEBOUNCE, move |(_, _)| {
+            job(monotonic_millis())
+        });
+    }
+
+    fn suggestion_job(
+        &self,
+        query: String,
+        generation: u64,
+        send: crossbeam::channel::Sender<crate::backends::messaging::ClientRequest>,
+    ) -> impl FnOnce(u64) -> Result<()> + Send + 'static {
+        let owner = self.request_owner;
+        let epoch = Arc::clone(&self.request_epoch);
+        let debounce = Arc::clone(&self.debounce);
+        move |now_ms| {
+            if epoch.load(Ordering::Acquire) != generation
+                || debounce.lock().expect("debounce state poisoned")
+                    .take_due(generation, now_ms).as_deref() != Some(query.as_str())
+            { return Ok(()); }
+            let callback_query = query.clone();
+            send.send(crate::backends::messaging::ClientRequest::ScopedSearch(ScopedSearch {
+                owner, generation, epoch, role: ScopedSearchRole::Suggestion,
+                callback: Box::new(move |client| Ok(crate::QueryResult::SearchSuggestions(
+                    client.get_search_suggestions(callback_query)?,
+                ))),
+            })).map_err(|_| anyhow::anyhow!("client request channel is closed"))?;
+            Ok(())
+        }
+    }
+
+    /// Trigger search query using sectioned API (ADR-section-as-container)
+    fn search(&mut self, ctx: &Ctx) {
         // Get search text from primary input
         let search_text = self.inputs.inputs.iter().find_map(|input| match input {
             InputType::Textbox(TextboxInput { value, filter_key: Some(_), .. })
@@ -263,20 +393,68 @@ impl SearchPaneV2 {
             _ => None,
         });
 
+        self.invalidate_requests();
         let Some(query_text) = search_text else {
             return;
         };
-
-        ctx.query().id(SEARCH_ID).replace_id(SEARCH_ID).target(PaneType::Search).query(
-            move |client| {
-                // Use the new sectioned API (api::Discovery::search)
+        let generation = self.next_generation_value();
+        let request = ScopedSearch {
+            owner: self.request_owner,
+            generation,
+            epoch: Arc::clone(&self.request_epoch),
+            role: ScopedSearchRole::Explicit,
+            callback: Box::new(move |client| {
                 use crate::backends::api::{Discovery, SearchQuery};
                 let results = Discovery::search(client, SearchQuery::new(&query_text))?;
                 Ok(QueryResult::SearchResultSectioned(crate::domain::search::SearchResults::from(
                     results,
                 )))
-            },
+            }),
+        };
+        if let Err(err) = ctx
+            .client_request_sender
+            .send(crate::backends::messaging::ClientRequest::ScopedSearch(request))
+        {
+            log::error!(error:? = err; "Failed to queue explicit search");
+        }
+    }
+
+    fn next_generation_value(&self) -> u64 {
+        self.request_epoch.load(Ordering::Acquire)
+    }
+
+    fn unwrap_scoped_completion(
+        &self,
+        id: &'static str,
+        data: QueryResult,
+    ) -> Option<QueryResult> {
+        if id != SEARCH_ID && id != SUGGESTIONS_ID {
+            return Some(data);
+        }
+        let QueryResult::Any(value) = data else {
+            return Some(data);
+        };
+        let completion = match value.downcast::<ScopedSearchCompletion>() {
+            Ok(completion) => *completion,
+            Err(value) => return Some(QueryResult::Any(value)),
+        };
+        let role_matches = matches!(
+            (id, completion.role),
+            (SEARCH_ID, ScopedSearchRole::Explicit)
+                | (SUGGESTIONS_ID, ScopedSearchRole::Suggestion)
         );
+        if !scoped_completion_is_current(
+            completion.owner,
+            completion.generation,
+            completion.epoch.load(Ordering::Acquire),
+            self.request_owner,
+            self.next_generation_value(),
+        )
+            || !role_matches
+        {
+            return None;
+        }
+        Some(completion.result)
     }
 
     fn apply_autocomplete_suggestions(&mut self, suggestions: Vec<String>) {
@@ -998,6 +1176,16 @@ impl SearchPaneV2 {
     }
 }
 
+impl Drop for SearchPaneV2 {
+    fn drop(&mut self) {
+        let generation = self.request_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut debounce) = self.debounce.lock() {
+            debounce.invalidate();
+        }
+        self.request_epoch.store(generation, Ordering::Release);
+    }
+}
+
 impl Pane for SearchPaneV2 {
     fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) -> Result<()> {
         let widths = &ctx.config.theme.column_widths;
@@ -1069,7 +1257,7 @@ impl Pane for SearchPaneV2 {
             match resolve_edit_command(event) {
                 EditCommand::Cancel => {
                     self.inputs.insert_mode = false;
-                    self.autocomplete.showing = false;
+                    self.invalidate_requests();
                     if let InputType::Numberbox(TextboxInput { value, cursor, .. }) =
                         self.inputs.focused_mut()
                     {
@@ -1156,18 +1344,11 @@ impl Pane for SearchPaneV2 {
             // Check if query changed and trigger suggestions
             let new_query = self.get_current_query_string();
             if new_query != old_query {
+                let (generation, should_schedule) = self.edit_query(new_query.clone());
                 self.autocomplete.set_query(new_query.clone());
-                if !new_query.is_empty() && new_query.len() > 1 {
-                    ctx.query()
-                        .id(SUGGESTIONS_ID)
-                        .replace_id(SUGGESTIONS_ID)
-                        .target(PaneType::Search)
-                        .query(move |client| {
-                            let suggestions = client.get_search_suggestions(new_query)?;
-                            Ok(QueryResult::SearchSuggestions(suggestions))
-                        });
-                } else {
-                    self.autocomplete.clear();
+                self.autocomplete.clear();
+                if should_schedule {
+                    self.schedule_suggestions(ctx, new_query, generation);
                 }
             }
 
@@ -1192,6 +1373,9 @@ impl Pane for SearchPaneV2 {
         _is_visible: bool,
         ctx: &Ctx,
     ) -> Result<()> {
+        let Some(data) = self.unwrap_scoped_completion(id, data) else {
+            return Ok(());
+        };
         match (id, data) {
             // NEW: Handle sectioned search results (ADR-section-as-container)
             (SEARCH_ID, QueryResult::SearchResultSectioned(results)) => {
@@ -1245,6 +1429,7 @@ impl Pane for SearchPaneV2 {
     }
 
     fn on_hide(&mut self, _ctx: &Ctx) -> Result<()> {
+        self.invalidate_requests();
         Ok(())
     }
 }
@@ -1308,6 +1493,7 @@ impl NavigatorPane for SearchPaneV2 {
                         if matches!(key.code(), KeyCode::Esc) {
                             // In search phase, Esc might mean "go back to previous pane"
                             // if there's nothing to cancel
+                            self.invalidate_requests();
                             key.stop_propagation();
                             return Ok(PaneAction::BackPane);
                         }
@@ -1398,6 +1584,9 @@ impl NavigatorPane for SearchPaneV2 {
         data: crate::QueryResult,
         ctx: &Ctx,
     ) -> Result<()> {
+        let Some(data) = self.unwrap_scoped_completion(id, data) else {
+            return Ok(());
+        };
         // Delegate to the Pane implementation's logic
         match (id, data) {
             // NEW: Handle sectioned search results (ADR-section-as-container)
@@ -1483,5 +1672,242 @@ impl TabPane for SearchPaneV2 {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod search_scheduling_tests {
+    use super::*;
+    use crate::{
+        backends::messaging::ClientRequest,
+        tests::fixtures::ctx_with_channels_and_receiver,
+    };
+    use crossbeam::channel::unbounded;
+
+    fn harness() -> (Ctx, crossbeam::channel::Receiver<ClientRequest>, SearchPaneV2) {
+        let channels = (unbounded(), unbounded());
+        let (ctx, rx) = ctx_with_channels_and_receiver(channels.0, channels.1);
+        let pane = SearchPaneV2::new(&ctx);
+        (ctx, rx, pane)
+    }
+
+    #[test]
+    fn production_suggestion_job_sends_only_latest_due_edit_to_real_request_channel() {
+        let (ctx, rx, mut pane) = harness();
+        pane.autocomplete.set_query("old".into());
+        pane.autocomplete.update("old".into(), vec!["old suggestion".into()]);
+        let (old_generation, _) = pane.edit_query_at("ab".into(), 0);
+        pane.autocomplete.clear();
+        let old_job = pane.suggestion_job("ab".into(), old_generation, ctx.client_request_sender.clone());
+        let (generation, _) = pane.edit_query_at("abc".into(), 80);
+        pane.autocomplete.clear();
+        let latest_job = pane.suggestion_job("abc".into(), generation, ctx.client_request_sender.clone());
+        assert!(pane.autocomplete.suggestions.is_empty());
+        old_job(230).unwrap();
+        latest_job(229).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        let (generation, _) = pane.edit_query_at("abc".into(), 80);
+        let job = pane.suggestion_job("abc".into(), generation, ctx.client_request_sender.clone());
+        job(230).unwrap();
+        let ClientRequest::ScopedSearch(request) = rx.try_recv().unwrap() else { panic!("expected scoped request") };
+        assert_eq!(request.owner, pane.request_owner);
+        assert_eq!(request.generation, generation);
+        assert_eq!(request.role, ScopedSearchRole::Suggestion);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn production_suggestion_job_is_invalidated_by_hide_and_drop() {
+        let (ctx, rx, mut pane) = harness();
+        let (generation, _) = pane.edit_query_at("ab".into(), 0);
+        let job = pane.suggestion_job("ab".into(), generation, ctx.client_request_sender.clone());
+        Pane::on_hide(&mut pane, &ctx).unwrap();
+        job(150).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        let (generation, _) = pane.edit_query_at("ab".into(), 200);
+        let job = pane.suggestion_job("ab".into(), generation, ctx.client_request_sender.clone());
+        drop(pane);
+        job(350).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn escape_backpane_invalidates_captured_timer_before_navigation_result() {
+        use crossterm::event::{KeyCode as CKeyCode, KeyEvent as CKeyEvent, KeyModifiers};
+        let (mut ctx, rx, mut pane) = harness();
+        pane.inputs.insert_mode = false;
+        let (generation, _) = pane.edit_query_at("ab".into(), 0);
+        let job = pane.suggestion_job("ab".into(), generation, ctx.client_request_sender.clone());
+        let mut key = crate::shared::key_event::KeyEvent::from(CKeyEvent::new(CKeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(NavigatorPane::handle_key(&mut pane, &mut key, &mut ctx).unwrap(), PaneAction::BackPane));
+        job(150).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn submit_queues_one_explicit_search_and_invalidates_captured_suggestion() {
+        let (ctx, rx, mut pane) = harness();
+        set_query(&mut pane, "query");
+        let (generation, _) = pane.edit_query_at("query".into(), 0);
+        let suggestion = pane.suggestion_job("query".into(), generation, ctx.client_request_sender.clone());
+        pane.search(&ctx);
+        let ClientRequest::ScopedSearch(explicit) = rx.try_recv().unwrap() else { panic!("expected explicit search") };
+        assert_eq!(explicit.role, ScopedSearchRole::Explicit);
+        suggestion(150).unwrap();
+        assert!(rx.try_recv().is_err());
+        pane.search(&ctx);
+        let ClientRequest::ScopedSearch(repeated) = rx.try_recv().unwrap() else { panic!("expected repeated search") };
+        assert_eq!(repeated.role, ScopedSearchRole::Explicit);
+        assert_ne!(explicit.generation, repeated.generation);
+    }
+
+    fn completion(pane: &SearchPaneV2, generation: u64, role: ScopedSearchRole, result: QueryResult) -> QueryResult {
+        QueryResult::Any(Box::new(ScopedSearchCompletion {
+            owner: pane.request_owner, generation, epoch: Arc::clone(&pane.request_epoch), role, result,
+        }))
+    }
+
+    fn set_query(pane: &mut SearchPaneV2, query: &str) {
+        if let Some(InputType::Textbox(input)) = pane.inputs.inputs.iter_mut().find(|input| {
+            matches!(input, InputType::Textbox(textbox) if textbox.filter_key.is_some())
+        }) {
+            input.value = query.into();
+        }
+    }
+
+    fn deliver(pane: &mut SearchPaneV2, navigator_route: bool, id: &'static str, result: QueryResult, ctx: &Ctx) {
+        if navigator_route {
+            NavigatorPane::on_query_finished(pane, id, result, ctx).unwrap();
+        } else {
+            Pane::on_query_finished(pane, id, result, true, ctx).unwrap();
+        }
+    }
+
+    #[test]
+    fn both_real_completion_routes_reject_aba_stale_and_accept_current_suggestion_and_search() {
+        for navigator_route in [false, true] {
+            let (ctx, rx, mut pane) = harness();
+
+            // Same owner and text ensure only the obsolete revision rejects this completion.
+            set_query(&mut pane, "same text");
+            pane.autocomplete.set_query("same text".into());
+            pane.autocomplete.update("same text".into(), vec!["keep".into()]);
+            let (stale_revision, _) = pane.edit_query_at("same text".into(), 0);
+            let (current_revision, _) = pane.edit_query_at("same text".into(), 1);
+            set_query(&mut pane, "same text");
+            pane.autocomplete.set_query("same text".into());
+            let before = pane.autocomplete.suggestions.clone();
+            let stale_suggestion = QueryResult::Any(Box::new(ScopedSearchCompletion {
+                owner: pane.request_owner,
+                generation: stale_revision,
+                epoch: Arc::clone(&pane.request_epoch),
+                role: ScopedSearchRole::Suggestion,
+                result: QueryResult::SearchSuggestions(vec!["stale suggestion".into()]),
+            }));
+            deliver(&mut pane, navigator_route, SUGGESTIONS_ID, stale_suggestion, &ctx);
+            assert_eq!(pane.autocomplete.suggestions, before);
+
+            let current_suggestion = completion(&pane, current_revision, ScopedSearchRole::Suggestion,
+                QueryResult::SearchSuggestions(vec!["current suggestion".into()]));
+            deliver(&mut pane, navigator_route, SUGGESTIONS_ID, current_suggestion, &ctx);
+            assert_eq!(pane.autocomplete.suggestions, ["current suggestion"]);
+            assert!(pane.autocomplete.showing);
+
+            // Use actual submitted request envelopes; repeated Enter advances revision with identical query text.
+            set_query(&mut pane, "same text");
+            pane.search(&ctx);
+            let ClientRequest::ScopedSearch(stale_search) = rx.try_recv().unwrap() else { panic!("expected search") };
+            pane.search(&ctx);
+            let ClientRequest::ScopedSearch(current_search) = rx.try_recv().unwrap() else { panic!("expected repeated search") };
+            let results = || {
+                use crate::domain::{display::SearchKey, search::{PlayableItem, SearchItem, SearchSection, SearchResults, SongItem}};
+                let mut results = SearchResults::default();
+                results.add_section(SearchSection::new("songs", "Songs", vec![SearchItem::Playable(
+                    PlayableItem::Song(SongItem {
+                        video_id: "video".into(), title: "Expected item".into(), artist: "Artist".into(),
+                        album: None, duration: None, thumbnail: None, explicit: false,
+                        radio_playlist_id: None, search_key: SearchKey::default(),
+                    }),
+                )]));
+                QueryResult::SearchResultSectioned(results)
+            };
+            let stale_search_result = QueryResult::Any(Box::new(ScopedSearchCompletion {
+                owner: stale_search.owner,
+                generation: stale_search.generation,
+                epoch: stale_search.epoch,
+                role: stale_search.role,
+                result: results(),
+            }));
+            deliver(&mut pane, navigator_route, SEARCH_ID, stale_search_result, &ctx);
+            assert_eq!(pane.phase, Phase::Search);
+            assert_eq!(pane.view.stack_depth(), 1);
+
+            let current_search_result = QueryResult::Any(Box::new(ScopedSearchCompletion {
+                owner: current_search.owner,
+                generation: current_search.generation,
+                epoch: current_search.epoch,
+                role: current_search.role,
+                result: results(),
+            }));
+            deliver(&mut pane, navigator_route, SEARCH_ID, current_search_result, &ctx);
+            assert_eq!(pane.phase, Phase::BrowseResults);
+            let Some(SearchableContent::Results(results)) = pane.view.current().map(|level| &level.content) else {
+                panic!("expected search results content");
+            };
+            assert!(results.title.contains("Results"));
+            assert!(results.items.iter().any(|item| matches!(item, crate::domain::DetailItem::Song(song) if song.title() == "Expected item")));
+        }
+    }
+
+    #[test]
+    fn rapid_edits_coalesce_and_debounce_without_another_key_event() {
+        let mut policy = AutocompleteDebounce::default();
+        let (first_generation, first_scheduled) = policy.edit("dont".into(), 0);
+        assert!(first_scheduled);
+        assert_eq!(policy.take_due(first_generation, 149), None);
+
+        let (latest_generation, latest_scheduled) = policy.edit("dont break".into(), 80);
+        assert!(latest_scheduled);
+        assert_eq!(policy.take_due(first_generation, 230), None);
+        assert_eq!(policy.take_due(latest_generation, 229), None);
+        assert_eq!(policy.take_due(latest_generation, 230).as_deref(), Some("dont break"));
+        assert_eq!(policy.take_due(latest_generation, 400), None);
+    }
+
+    #[test]
+    fn short_or_empty_edits_cancel_pending_suggestion_timer() {
+        let mut policy = AutocompleteDebounce::default();
+        let (old_generation, _) = policy.edit("query".into(), 0);
+        let (new_generation, should_schedule) = policy.edit("".into(), 40);
+        assert!(!should_schedule);
+        assert_eq!(policy.take_due(old_generation, 500), None);
+        assert_eq!(policy.take_due(new_generation, 500), None);
+        let (short_generation, should_schedule) = policy.edit("a".into(), 600);
+        assert!(!should_schedule);
+        assert_eq!(policy.take_due(short_generation, 1000), None);
+    }
+
+    #[test]
+    fn invalidation_and_aba_generations_reject_old_successes() {
+        let owner = id::new();
+        let mut policy = AutocompleteDebounce::default();
+        let (first, _) = policy.edit("same query".into(), 0);
+        let (aba, _) = policy.edit("different".into(), 10);
+        let (latest, _) = policy.edit("same query".into(), 20);
+        assert_ne!(first, latest);
+        assert!(!scoped_completion_is_current(owner, first, first, owner, latest));
+        assert!(!scoped_completion_is_current(owner, aba, aba, owner, latest));
+
+        // Submit, clear, Escape, hide and reopen all invalidate by advancing
+        // the same epoch; pane replacement changes the owner as well.
+        for _ in 0..5 {
+            let prior = policy.generation;
+            let current = policy.invalidate();
+            assert!(!scoped_completion_is_current(owner, prior, prior, owner, current));
+        }
+        let replacement = id::new();
+        assert!(!scoped_completion_is_current(owner, policy.generation, policy.generation, replacement, policy.generation));
     }
 }

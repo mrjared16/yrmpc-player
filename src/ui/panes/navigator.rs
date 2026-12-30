@@ -135,6 +135,13 @@ impl Navigator {
         }
     }
 
+    fn set_active_pane(&mut self, pane: PaneId) {
+        if self.active == PaneId::Tab(TabId::Search) && pane != self.active {
+            self.search_pane.invalidate_requests();
+        }
+        self.active = pane;
+    }
+
     /// Create the action dispatcher with default handlers.
     fn create_action_dispatcher() -> crate::actions::ActionDispatcher {
         use crate::actions::{
@@ -253,7 +260,7 @@ impl Navigator {
             self.history.remove(0);
         }
 
-        self.active = pane;
+        self.set_active_pane(pane);
     }
 
     /// Switch to a tab by hotkey (1/2/3).
@@ -275,7 +282,7 @@ impl Navigator {
                     continue; // Skip empty detail pane
                 }
             }
-            self.active = prev;
+            self.set_active_pane(prev);
             return true;
         }
         false
@@ -301,7 +308,7 @@ impl Navigator {
             }
         }
 
-        self.active = target;
+        self.set_active_pane(target);
 
         // Content should already be pushed via push_content() before this is called.
         // If the detail pane is empty, log a warning.
@@ -492,7 +499,7 @@ impl Navigator {
             if self.history.len() > self.max_history {
                 self.history.remove(0);
             }
-            self.active = target;
+            self.set_active_pane(target);
         }
     }
 

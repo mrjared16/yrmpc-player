@@ -135,7 +135,9 @@ impl<'ui> Ui<'ui> {
         self.layout.for_each_pane(self.area, &mut |pane, _, _, _| {
             match self.panes.get_mut(&pane.pane, ctx)? {
                 Panes::TabContent => {
-                    active_tab_call!(self, ctx, on_hide(ctx))?;
+                    if self.navigator.is_none() {
+                        active_tab_call!(self, ctx, on_hide(ctx))?;
+                    }
                 }
                 _ => {}
             }
@@ -148,7 +150,9 @@ impl<'ui> Ui<'ui> {
         self.layout.for_each_pane(self.area, &mut |pane, pane_area, _, _| {
             match self.panes.get_mut(&pane.pane, ctx)? {
                 Panes::TabContent => {
-                    active_tab_call!(self, ctx, before_show(pane_area, ctx))?;
+                    if self.navigator.is_none() {
+                        active_tab_call!(self, ctx, before_show(pane_area, ctx))?;
+                    }
                 }
                 _ => {}
             }
@@ -869,7 +873,9 @@ impl<'ui> Ui<'ui> {
             }
         }
 
-        if let crossterm::event::KeyCode::Char(c) = key.code() {
+        if !key.is_propagation_stopped()
+            && let crossterm::event::KeyCode::Char(c) = key.code()
+        {
             if let Some(idx) = c.to_digit(10) {
                 let idx = idx as usize;
                 if idx >= 1 && idx <= 9 {
@@ -891,7 +897,9 @@ impl<'ui> Ui<'ui> {
         self.layout.for_each_pane(self.area, &mut |pane, pane_area, _, _| {
             match self.panes.get_mut(&pane.pane, ctx)? {
                 Panes::TabContent => {
-                    active_tab_call!(self, ctx, before_show(pane_area, ctx))?;
+                    if self.navigator.is_none() {
+                        active_tab_call!(self, ctx, before_show(pane_area, ctx))?;
+                    }
                 }
                 mut pane_instance => {
                     pane_call!(pane_instance, calculate_areas(pane_area, ctx))?;
@@ -1227,7 +1235,9 @@ impl<'ui> Ui<'ui> {
         self.layout.for_each_pane(self.area, &mut |pane, pane_area, _, _| {
             match self.panes.get_mut(&pane.pane, ctx)? {
                 Panes::TabContent => {
-                    active_tab_call!(self, ctx, resize(pane_area, ctx))?;
+                    if self.navigator.is_none() {
+                        active_tab_call!(self, ctx, resize(pane_area, ctx))?;
+                    }
                 }
                 mut pane_instance => {
                     pane_call!(pane_instance, calculate_areas(pane_area, ctx))?;
@@ -1289,10 +1299,10 @@ impl<'ui> Ui<'ui> {
         }
 
         for pane_type in &ctx.config.active_panes {
-            let visible = self
-                .tabs
-                .get(&ctx.active_tab)
-                .is_some_and(|tab| tab.panes.panes_iter().any(|pane| pane.pane == *pane_type))
+            let visible = (self.navigator.is_none()
+                && self.tabs
+                    .get(&ctx.active_tab)
+                    .is_some_and(|tab| tab.panes.panes_iter().any(|pane| pane.pane == *pane_type)))
                 || self.layout.panes_iter().any(|pane| pane.pane == *pane_type);
 
             match self.panes.get_mut(pane_type, ctx)? {
@@ -1354,9 +1364,9 @@ impl<'ui> Ui<'ui> {
                 }
 
                 let visible =
-                    self.tabs.get(&ctx.active_tab).is_some_and(|tab| {
+                    (self.navigator.is_none() && self.tabs.get(&ctx.active_tab).is_some_and(|tab| {
                         tab.panes.panes_iter().any(|pane| pane.pane == pane_type)
-                    }) || self.layout.panes_iter().any(|pane| pane.pane == pane_type);
+                    })) || self.layout.panes_iter().any(|pane| pane.pane == pane_type);
 
                 match self.panes.get_mut(&pane_type, ctx)? {
                     #[cfg(debug_assertions)]
@@ -1574,5 +1584,168 @@ impl Config {
                 .end_style(scrollbar.ends_style)
                 .thumb_style(scrollbar.thumb_style),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent as CKeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::{tests::fixtures::ctx as fixture_ctx, ui::panes::navigator_types::InputMode};
+
+    fn test_ctx() -> Ctx {
+        let mut ctx = fixture_ctx();
+        let mut config = (*ctx.config).clone();
+        let mut names = config.tabs.names.clone();
+        names.sort_by_key(|name| match name.as_str() {
+            "Search" => 0,
+            "Queue" => 1,
+            _ => 2,
+        });
+        config.tabs.names = names;
+        ctx.config = std::sync::Arc::new(config);
+        ctx.active_tab = "Search".into();
+        ctx
+    }
+
+    fn press(ui: &mut Ui<'_>, ctx: &mut Ctx, code: KeyCode) -> KeyEvent {
+        let mut key = KeyEvent::from(CKeyEvent::new(code, KeyModifiers::NONE));
+        ui.handle_key(&mut key, ctx).unwrap();
+        key
+    }
+
+    fn render_search_input(ui: &mut Ui<'_>, ctx: &Ctx) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(200, 10)).unwrap();
+        let buf = terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let pane = ui.navigator.as_mut().unwrap().search_pane_mut();
+                Pane::render(pane, frame, area, ctx).unwrap();
+            })
+            .unwrap()
+            .buffer;
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    #[test]
+    fn navigator_tab_lifecycle_does_not_activate_legacy_album_art() {
+        use std::sync::atomic::Ordering;
+        use crate::ui::image::facade::IS_SHOWING;
+
+        let mut ctx = test_ctx();
+        let mut config = (*ctx.config).clone();
+        config.album_art.method = crate::config::album_art::ImageMethod::None;
+        ctx.config = std::sync::Arc::new(config);
+        ctx.queue_state().reconcile_from_backend(vec![crate::domain::Song {
+            id: Some(1),
+            uri: "test".into(),
+            metadata: std::collections::HashMap::from([("title".into(), vec!["DiagnosticTitle".into()])]),
+            ..Default::default()
+        }]);
+        let area = Rect::new(0, 0, 120, 20);
+        let mut ui = Ui::new(&ctx).unwrap();
+        IS_SHOWING.store(false, Ordering::Relaxed);
+        ui.before_show(area, &mut ctx).unwrap();
+        ui.change_tab("Queue".into(), &mut ctx).unwrap();
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "tab switch activated legacy art");
+        ui.resize(area, &ctx).unwrap();
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "resize activated legacy art");
+        ui.on_event(UiEvent::Displayed, &mut ctx).unwrap();
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "event activated legacy art");
+        ui.on_command_finished("album_art", Some(PaneType::AlbumArt), QueryResult::AlbumArt(None), &mut ctx).unwrap();
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "late query activated legacy art");
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        let buf = terminal.draw(|frame| ui.render(frame, &mut ctx).unwrap()).unwrap().buffer;
+        let left: String = (0..20).flat_map(|y| (0..40).map(move |x| buf[(x, y)].symbol())).collect();
+        assert!(left.contains("DiagnosticTitle"));
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "Navigator must not activate legacy art");
+
+        let mut startup_ui = Ui::new(&ctx).unwrap();
+        startup_ui.before_show(area, &mut ctx).unwrap();
+        assert!(!IS_SHOWING.load(Ordering::Relaxed), "Queue startup activated legacy art");
+
+        let mut config = (*ctx.config).clone();
+        config.legacy_panes.enabled = true;
+        ctx.config = std::sync::Arc::new(config);
+        ctx.active_tab = "Search".into();
+        let mut legacy_ui = Ui::new(&ctx).unwrap();
+        IS_SHOWING.store(false, Ordering::Relaxed);
+        legacy_ui.before_show(area, &mut ctx).unwrap();
+        legacy_ui.change_tab("Queue".into(), &mut ctx).unwrap();
+        assert!(IS_SHOWING.load(Ordering::Relaxed), "legacy art lifecycle must remain active");
+        IS_SHOWING.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn digit_keys_in_search_insert_mode_stay_on_search_and_edit_query() {
+        let mut ctx = test_ctx();
+        assert_eq!(ctx.config.tabs.names[0].as_str(), "Search");
+        assert_eq!(ctx.config.tabs.names[1].as_str(), "Queue");
+        let mut ui = Ui::new(&ctx).unwrap();
+
+        press(&mut ui, &mut ctx, KeyCode::Char('i'));
+        assert_eq!(ui.navigator.as_ref().unwrap().mode(), InputMode::Edit);
+
+        for digit in ['2', '1', '3'] {
+            let key = press(&mut ui, &mut ctx, KeyCode::Char(digit));
+            assert!(key.is_propagation_stopped(), "digit {digit} should be consumed in insert mode");
+            assert_eq!(
+                ctx.active_tab.as_str(),
+                "Search",
+                "digit {digit} must not switch tabs while editing the search query"
+            );
+            assert_eq!(
+                ui.navigator.as_ref().unwrap().active_pane_id(),
+                PaneId::Tab(TabId::Search)
+            );
+        }
+
+        assert_eq!(ui.navigator.as_ref().unwrap().mode(), InputMode::Edit);
+        let rendered = render_search_input(&mut ui, &ctx);
+        assert!(
+            rendered.contains("213"),
+            "search input should contain typed digits, rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn esc_leaves_search_input_then_digit_switches_to_queue() {
+        let mut ctx = test_ctx();
+        let mut ui = Ui::new(&ctx).unwrap();
+
+        press(&mut ui, &mut ctx, KeyCode::Char('i'));
+        assert_eq!(ui.navigator.as_ref().unwrap().mode(), InputMode::Edit);
+
+        press(&mut ui, &mut ctx, KeyCode::Esc);
+        assert_eq!(ui.navigator.as_ref().unwrap().mode(), InputMode::Normal);
+        assert_eq!(ctx.active_tab.as_str(), "Search");
+
+        let key = press(&mut ui, &mut ctx, KeyCode::Char('2'));
+        assert_eq!(ctx.active_tab.as_str(), "Queue");
+        assert_eq!(ui.navigator.as_ref().unwrap().active_pane_id(), PaneId::Tab(TabId::Queue));
+        assert!(key.is_propagation_stopped());
+    }
+
+    #[test]
+    fn digit_key_consumed_by_modal_does_not_switch_tabs() {
+        let mut ctx = test_ctx();
+        let mut ui = Ui::new(&ctx).unwrap();
+        let modal: InputModal<'_, fn(&Ctx, &str) -> Result<()>> = InputModal::new(&ctx);
+        ui.modals.push(Box::new(modal));
+
+        let key = press(&mut ui, &mut ctx, KeyCode::Char('2'));
+
+        assert!(key.is_propagation_stopped());
+        assert_eq!(ctx.active_tab.as_str(), "Search");
+        assert_eq!(ui.modals.len(), 1);
     }
 }

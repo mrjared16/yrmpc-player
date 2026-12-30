@@ -12,10 +12,22 @@ use crate::backends::youtube::{
 
 /// Handle Play command
 ///
-/// When in Idle state with items in queue, reloads the track at current
-/// position. Otherwise just unpauses playback.
+/// If MPV is currently paused with an active playlist item, resumes playback
+/// directly (covers external pause via MPRIS). When idle/stopped with items in
+/// queue, reloads the track at current position. Otherwise just unpauses.
 pub fn handle_play(orchestrator: &Orchestrator, event_tx: &Sender<String>) -> ServerResponse {
     let state = orchestrator.state_tracker().get();
+    let playlist_pos = orchestrator.playback().get_playlist_pos().ok();
+    let paused = orchestrator.playback().is_paused().ok();
+
+    if paused == Some(true) && playlist_pos.is_some_and(|pos| pos >= 0) {
+        log::info!(
+            "[STATE] resume paused playback state={:?} playlist_pos={:?}",
+            state,
+            playlist_pos
+        );
+        return unpause(orchestrator, event_tx);
+    }
 
     if matches!(state, PlaybackState::Idle | PlaybackState::Stopped)
         && orchestrator.queue().len() > 0
@@ -25,9 +37,14 @@ pub fn handle_play(orchestrator: &Orchestrator, event_tx: &Sender<String>) -> Se
         return orchestrator.play_position_sync(pos);
     }
 
-    log::info!("[STATE] unpause");
+    log::info!("[STATE] unpause state={:?}", state);
+    unpause(orchestrator, event_tx)
+}
+
+fn unpause(orchestrator: &Orchestrator, event_tx: &Sender<String>) -> ServerResponse {
     match orchestrator.playback().unpause() {
         Ok(_) => {
+            orchestrator.state_tracker().force_set(PlaybackState::Playing);
             let _ = event_tx.send("player".to_string());
             ServerResponse::Ok
         }
@@ -151,5 +168,27 @@ mod tests {
         );
         assert!(recording.prefetched.lock().is_empty());
         assert_eq!(recording.activated_windows.lock().clone(), vec![vec!["song-0".to_string()]]);
+    }
+
+    #[test]
+    fn play_resumes_paused_track_without_rebuilding_playlist() {
+        let (_mpv_guard, _temp_dir, orchestrator, recording) = setup_orchestrator();
+        orchestrator.queue().add(test_song("song-0"), None);
+        orchestrator.queue().add(test_song("song-1"), None);
+
+        assert!(matches!(orchestrator.play_position_sync(0), ServerResponse::Ok));
+        orchestrator.playback().pause().unwrap();
+        // Simulate stale tracker state caused by out-of-band pause (e.g. MPRIS).
+        orchestrator.state_tracker().force_set(PlaybackState::Idle);
+
+        let prepared_before_resume = recording.prepared.lock().len();
+
+        let (event_tx, _event_rx) = crossbeam::channel::unbounded();
+        let response = handle_play(&orchestrator, &event_tx);
+
+        assert!(matches!(response, ServerResponse::Ok));
+        assert!(!orchestrator.playback().is_paused().unwrap());
+        assert!(matches!(orchestrator.state_tracker().get(), PlaybackState::Playing));
+        assert_eq!(recording.prepared.lock().len(), prepared_before_resume);
     }
 }

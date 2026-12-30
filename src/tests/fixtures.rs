@@ -53,13 +53,20 @@ pub fn ctx_with_channels(
     work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
     client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
 ) -> Ctx {
+    ctx_with_channels_and_receiver(work_request_channel, client_request_channel).0
+}
+
+pub(crate) fn ctx_with_channels_and_receiver(
+    work_request_channel: (Sender<WorkRequest>, Receiver<WorkRequest>),
+    client_request_channel: (Sender<ClientRequest>, Receiver<ClientRequest>),
+) -> (Ctx, Receiver<ClientRequest>) {
     let (tx, rx) = unbounded();
     std::mem::forget(rx);
 
     let (work_tx, _work_rx) = work_request_channel;
-    let (client_tx, _client_rx) = client_request_channel;
+    let (client_tx, client_rx) = client_request_channel;
 
-    create_ctx_inner(tx, work_tx, client_tx)
+    (create_ctx_inner(tx, work_tx, client_tx), client_rx)
 }
 
 fn create_ctx_inner(
